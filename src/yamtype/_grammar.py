@@ -568,7 +568,12 @@ def _decode_percent_default(raw: str) -> str:
 
 def _parse_env(args: tuple[str, ...] | None, *, nullable: bool, depth: int) -> EnvSpec:
     if args is None:
-        return EnvSpec(inner=StrSpec(), has_default=False, default=None, nullable=nullable)
+        return EnvSpec(
+            inner=StrSpec(min_len=1),
+            has_default=False,
+            default=None,
+            nullable=nullable,
+        )
 
     inner: ScalarSpec | None = None
     has_default = False
@@ -590,8 +595,19 @@ def _parse_env(args: tuple[str, ...] | None, *, nullable: bool, depth: int) -> E
             assert not isinstance(parsed, (ListSpec, DictSpec, EnvSpec))
             inner = parsed
 
+    if inner is None:
+        inner = StrSpec(min_len=1)
+    elif isinstance(inner, StrSpec) and inner.min_len is None:
+        if inner.max_len is not None and inner.max_len < 1:
+            raise TagParseError(
+                "Invalid bounds on '!env(str)': '!env' strings default to min=1 "
+                f"(conflicts with max={inner.max_len}); "
+                "pass 'min=0' explicitly to allow empty strings"
+            )
+        inner = inner._replace(min_len=1)
+
     return EnvSpec(
-        inner=inner if inner is not None else StrSpec(),
+        inner=inner,
         has_default=has_default,
         default=default_val,
         nullable=nullable,

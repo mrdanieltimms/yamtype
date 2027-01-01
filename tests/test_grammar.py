@@ -24,6 +24,7 @@ def test_parse_basic_scalar_tags() -> None:
     assert parse_tag("!str") == StrSpec()
     assert parse_tag("!str?") == StrSpec(nullable=True)
     assert parse_tag("!str(min=1;max=10)") == StrSpec(min_len=1, max_len=10)
+    assert parse_tag("!str(max=0)") == StrSpec(max_len=0)
     assert parse_tag("!str(min=0;max=0)?") == StrSpec(min_len=0, max_len=0, nullable=True)
 
     assert parse_tag("!int") == IntSpec()
@@ -91,44 +92,55 @@ def test_parse_nested_containers() -> None:
 
 
 def test_parse_env_tags_and_percent_decoding() -> None:
-    assert parse_tag("!env") == EnvSpec(inner=StrSpec())
-    assert parse_tag("!env?") == EnvSpec(inner=StrSpec(), nullable=True)
+    assert parse_tag("!env") == EnvSpec(inner=StrSpec(min_len=1))
+    assert parse_tag("!env?") == EnvSpec(inner=StrSpec(min_len=1), nullable=True)
+    assert parse_tag("!env(str)") == EnvSpec(inner=StrSpec(min_len=1))
+    assert parse_tag("!env(str)?") == EnvSpec(inner=StrSpec(min_len=1), nullable=True)
+    assert parse_tag("!env(str(min=0))") == EnvSpec(inner=StrSpec(min_len=0))
+    assert parse_tag("!env(str(min=0))?") == EnvSpec(inner=StrSpec(min_len=0), nullable=True)
+    assert parse_tag("!env(str(min=0;max=0))") == EnvSpec(inner=StrSpec(min_len=0, max_len=0))
+    assert parse_tag("!env(str(max=10))") == EnvSpec(inner=StrSpec(min_len=1, max_len=10))
+    assert parse_tag("!env(str(min=2;max=10))") == EnvSpec(inner=StrSpec(min_len=2, max_len=10))
     assert parse_tag("!env(int(1;64);default=4)") == EnvSpec(
         inner=IntSpec(ge=1, le=64),
         has_default=True,
         default="4",
     )
     assert parse_tag("!env(default=hello%20world)") == EnvSpec(
-        inner=StrSpec(),
+        inner=StrSpec(min_len=1),
         has_default=True,
         default="hello world",
     )
     assert parse_tag("!env(str;default=100%25%3Ba%29b)") == EnvSpec(
-        inner=StrSpec(),
+        inner=StrSpec(min_len=1),
         has_default=True,
         default="100%;a)b",
     )
     assert parse_tag("!env(str;default=hello%21)") == EnvSpec(
-        inner=StrSpec(),
+        inner=StrSpec(min_len=1),
         has_default=True,
         default="hello!",
     )
     assert parse_tag("!env(str;default=%C3%A9)") == EnvSpec(
-        inner=StrSpec(),
+        inner=StrSpec(min_len=1),
         has_default=True,
         default="é",
     )
     assert parse_tag("!env(str;default=a=b)") == EnvSpec(
-        inner=StrSpec(),
+        inner=StrSpec(min_len=1),
         has_default=True,
         default="a=b",
     )
-    assert parse_tag("!env(str;default=)") == EnvSpec(
-        inner=StrSpec(),
+    assert parse_tag("!env(str(min=0);default=)") == EnvSpec(
+        inner=StrSpec(min_len=0),
         has_default=True,
         default="",
     )
-    assert parse_tag("!env(str)?") == EnvSpec(inner=StrSpec(), nullable=True)
+    assert parse_tag("!env(str;default=)") == EnvSpec(
+        inner=StrSpec(min_len=1),
+        has_default=True,
+        default="",
+    )
 
 
 @pytest.mark.parametrize(
@@ -223,6 +235,10 @@ def test_parse_env_tags_and_percent_decoding() -> None:
         "!env(str;default=abc%)",
         "!env(str;default=%FF)",
         "!env(str;default=hello!)",
+        "!env(str(max=0))",
+        "!env(str(max=0))?",
+        "!env(str(max=0);default=)",
+        "!env(default=;str(max=0))",
     ],
 )
 def test_invalid_tags_rejected(bad_tag: str) -> None:

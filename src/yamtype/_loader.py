@@ -47,6 +47,7 @@ from ._env import (
     load_dotenv_map,
     load_project_settings,
     parse_dotenv_env_flag,
+    resolve_dotenv_path,
 )
 from ._grammar import (
     Diagnostic,
@@ -156,6 +157,7 @@ class CheckResult(NamedTuple):
     warnings: tuple[Diagnostic, ...] = ()
     active_env: str | None = None
     skipped_subprojects: tuple[str, ...] = ()
+    missing_dotenv: str | None = None
 
 
 class _ParsedBaseFile(NamedTuple):
@@ -783,6 +785,7 @@ def _merge_overlay_section(
                 diagnostics=diagnostics,
                 mapping_factory=mapping_factory,
                 check_self_tag=False,
+                redact_var=base_entry.env_var,
             )
             overrides[key] = base_entry._replace(
                 value=validated,
@@ -1369,6 +1372,16 @@ def check_project(
         if nm.rel_path not in overlay_rel_set
     )
 
+    missing_dotenv: str | None = None
+    try:
+        configured_dotenv_path = resolve_dotenv_path(config_root, settings.dotenv)
+    except YamtypeError:
+        configured_dotenv_path = None
+    if configured_dotenv_path is not None and not os.path.lexists(configured_dotenv_path):
+        missing_dotenv = rel_posix_under_root(
+            configured_dotenv_path, config_root, root_resolved=True
+        )
+
     return CheckResult(
         root_path=config_root,
         config_files=base_files,
@@ -1379,4 +1392,5 @@ def check_project(
         warnings=near_miss_warnings,
         active_env=active_env,
         skipped_subprojects=skipped_subprojects,
+        missing_dotenv=missing_dotenv,
     )

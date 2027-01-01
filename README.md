@@ -118,7 +118,7 @@ YAML 1.2 tags forbid whitespace and flow indicators (`, [ ] { }`). Tag parameter
 | `!url` | — | `str` | `str` | Validates `http`/`https` scheme and non-empty host. |
 | `!list(T)` | `min=N`, `max=N`; nested `T` allowed | `tuple[T, ...]` | `tuple[T, ...]` | Homogeneous immutable tuple (e.g. `!list(float(0.0;1.0);min=1)`). |
 | `!dict(K;V)` | `min=N`, `max=N`; nested `K`, `V` allowed | `_FrozenDict[K, V]` | `Mapping[K, V]` | Immutable, picklable mapping (e.g. `!dict(str;int(ge=0))`). |
-| `!env` | Optional inner type & `default=X` | Inner type (default `str`) | Inner type | Scalar is the env var name (`!env(int(1;64);default=4) MAX_WORKERS`). `default=` is percent-decoded (`%20` → space); malformed `%` escapes fail with `E003`. |
+| `!env` | Optional inner type & `default=X` | Inner type (default `str`) | Inner type | Scalar is the env var name (`!env(int(1;64);default=4) MAX_WORKERS`). `!env` / `!env(str)` rejects empty strings (`""`) by default (pass `!env(str(min=0))` to allow `""`). `default=` is percent-decoded (`%20` → space); malformed `%` escapes fail with `E003`. |
 | `<tag>?` | Trailing `?` with no space | `T \| None` | `T \| None` | Accepts plain unquoted `null` or `~` (or unset env var for `!env(...)?`). |
 
 ### Multi-File Header, Strict YAML & Key Rules
@@ -190,7 +190,7 @@ YAMTYPE_ENV=prod python app.py
 
 `!env` resolves lazily in strict order: **`os.environ` → optional `<root>/.env` fallback → percent-decoded `default=`**, and automatically re-reads and re-validates whenever the underlying `os.environ` variable is set, modified, or deleted, or when `YAMTYPE_DOTENV` or an enabled `.env` file changes (so tests using `monkeypatch.setenv(...)` and runtime env updates always see the current value).
 
-To prevent stray `.env` files from ever being loaded accidentally in Docker, Kubernetes, Airflow, AWS, or GCP deployments, **`.env` loading is disabled by default (`dotenv = false`)**. When enabled, `yamtype`'s built-in `.env` parser never mutates `os.environ`, reads `.env` lazily only when a `!env` variable is absent from `os.environ`, supports multiline single/double-quoted PEM keys and JSON, and silently ignores a missing `.env` file.
+To prevent stray `.env` files from ever being loaded accidentally in Docker, Kubernetes, Airflow, AWS, or GCP deployments, **`.env` loading is disabled by default (`dotenv = false`)**. When enabled, `yamtype`'s built-in `.env` parser never mutates `os.environ`, reads `.env` lazily only when a `!env` variable is absent from `os.environ`, supports multiline single/double-quoted PEM keys and JSON, and silently ignores a missing `.env` file at runtime (`yamtype check` prints a CLI-only `Note:` when a configured `.env` file is not found). Lines without `KEY=VALUE`, variable names containing whitespace or control characters, and unquoted values that start with `#` after whitespace fail with `E006` (line number only, never the content).
 
 Opt in for local development via `YAMTYPE_DOTENV=1` (or `true`/`yes`/`on`), or configure settings in `<root>/.yamtype` (TOML, takes precedence) or `[tool.yamtype]` in `<root>/pyproject.toml`:
 
@@ -216,8 +216,9 @@ environments = ["dev", "staging", "prod"]  # optional: reject unlisted overlay n
 
 ### Schema Hygiene
 
-* **Use `!env(str(min=1))` for required secrets** so an empty environment variable (`API_KEY=""`) fails validation with `E002` instead of silently passing as an empty string.
-* **Never store secrets as literal overrides in `*.<env>.yaml` overlays.** Overlays are plain YAML files typically tracked in Git, and literal overlay values are not redacted in diagnostics or `repr()`. Keep secrets in `!env(...)` bindings injected by your runtime secret manager.
+* **Redaction stops when you read a value.** `yp.secrets.api_key` is a plain `str`. Pass it straight to the call that needs it: if you store it in a variable, error trackers that record local variables can capture it, and notebooks save it if you display it.
+* **Empty env vars fail closed by default.** `!env` and `!env(str)` (including `!env(str)?`) default to `min=1`, so an empty environment variable (`API_KEY=""`) fails validation with `E002` instead of silently passing as `""` or falling back to `.env`. Use `!env(str(min=0))` when an empty string is intentionally valid.
+* **Never store secrets as literal overrides in `*.<env>.yaml` overlays.** Overlays are plain YAML files typically tracked in Git. Literals that override an `!env` key are redacted in diagnostics, `repr()`, `to_dict()`, and `yamtype tree`, but they still sit in the file and in pickles. Keep secrets in `!env(...)` bindings injected by your runtime secret manager.
 
 ### Docker & Containers
 
@@ -345,7 +346,7 @@ Paste this block into your project's `AGENTS.md` or `CLAUDE.md` so coding agents
 - **Tag syntax:** Every leaf value in a base file must have a `!tag`. Tag parameters use **semicolons `;`**, never commas (`,`), and `?` has no leading space:
   - `!str`, `!str(min=1;max=64)`, `!int(1;100)`, `!float(0.0;1.0)`, `!float(gt=0.0)`, `!bool`
   - `!enum(a;b;c)`, `!date` (`YYYY-MM-DD`), `!datetime`, `!path`, `!url`
-  - `!list(T;min=1)`, `!dict(K;V)`, `!env(int(1;64);default=4) VAR_NAME` (`default=` uses `%20` for spaces)
+  - `!list(T;min=1)`, `!dict(K;V)`, `!env(int(1;64);default=4) VAR_NAME` (`default=` uses `%20` for spaces; `!env` / `!env(str)` rejects `""` by default—use `!env(str(min=0))` to allow empty)
   - Append `?` for nullable values (`!str?`, `!env(str)?`); write explicit `null` or `~`, never a blank value.
 - **Overlays (`<stem>.<env>.yaml`):** Plain untagged YAML only—never put `!tags` in overlays and never add keys missing from the base file.
 - **Forbidden YAML:** No keys starting with `_`, no key named `keys`, no top-level `check`/`reload`/`to_dict`, no duplicate keys, no anchors/aliases (`*`) or merge keys (`<<`).

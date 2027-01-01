@@ -313,9 +313,9 @@ COLOR=#ff00aa
 URL=https://example.com/a#frag
 EMPTY=
 SPACED_EMPTY=""   # comment after quoted empty
-SPACED_HASH = #s3cr3t!
-NO_EQUALS_LINE
-=EMPTY_KEY
+SPACED_HASH = '#s3cr3t!'
+export\tTAB_EXPORTED=7
+export=literal_export_var
 DUPLICATE=first
 DUPLICATE=second
 """,
@@ -332,6 +332,8 @@ DUPLICATE=second
         "EMPTY": "",
         "SPACED_EMPTY": "",
         "SPACED_HASH": "#s3cr3t!",
+        "TAB_EXPORTED": "7",
+        "export": "literal_export_var",
         "DUPLICATE": "second",
     }
     # Unclosed quotes are rejected with redacted E006
@@ -579,11 +581,137 @@ def test_env_invalid_var_names_and_bad_defaults_rejected(tmp_path: Path) -> None
         "v: !env(int(1;10);default=notanint) MY_VAR",
         "v: !env(int(1;10);default=999) MY_VAR",
         "v: !env(url;default=ftp://bad) MY_URL",
+        "v: !env(str;default=) MY_EMPTY_DEF",
+        "v: !env(default=) MY_BARE_EMPTY_DEF",
     ]
     for case in bad_env_cases:
         _write_cfg(tmp_path, case + "\n")
         res = check_project(root_env=str(tmp_path), env_name=None)
         assert [d.code for d in res.diagnostics] == ["E002"], f"Failed on {case!r}"
+
+
+def test_env_str_default_non_empty_escape_hatch_and_os_environ_precedence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import yamtype as yp
+
+    monkeypatch.setenv("YAMTYPE_ROOT", str(tmp_path))
+    monkeypatch.delenv("YAMTYPE_ENV", raising=False)
+    monkeypatch.delenv("YAMTYPE_DOTENV", raising=False)
+    (tmp_path / ".yamtype").write_text("dotenv = true\n", encoding="utf-8")
+
+    # Plain YAML !str "" and !str(max=0) "" remain allowed
+    _write_cfg(
+        tmp_path,
+        """
+plain_empty: !str ""
+plain_zero: !str(max=0) ""
+bare_env: !env BARE_ENV
+str_env: !env(str) STR_ENV
+opt_env: !env(str)? OPT_ENV
+max_env: !env(str(max=10)) MAX_ENV
+with_def: !env(str;default=fallback) DEF_ENV
+allow_empty: !env(str(min=0)) ALLOW_EMPTY
+opt_allow_empty: !env(str(min=0))? OPT_ALLOW_EMPTY
+empty_def: !env(str(min=0);default=) EMPTY_DEF
+zero_only: !env(str(min=0;max=0)) ZERO_ONLY
+""",
+    )
+    (tmp_path / ".env").write_text(
+        "BARE_ENV=from-dotenv\n"
+        "STR_ENV=from-dotenv\n"
+        "OPT_ENV=\n"
+        "MAX_ENV=\n"
+        "DEF_ENV=from-dotenv\n"
+        "ALLOW_EMPTY=from-dotenv\n"
+        "ZERO_ONLY=\n",
+        encoding="utf-8",
+    )
+
+    # Empty os.environ values strictly win over .env and fail closed with E002 for default !env(str)
+    monkeypatch.setenv("BARE_ENV", "")
+    monkeypatch.setenv("STR_ENV", "")
+    monkeypatch.delenv("OPT_ENV", raising=False)
+    monkeypatch.delenv("MAX_ENV", raising=False)
+    monkeypatch.setenv("DEF_ENV", "")
+    monkeypatch.setenv("ALLOW_EMPTY", "")
+    monkeypatch.delenv("OPT_ALLOW_EMPTY", raising=False)
+    monkeypatch.delenv("EMPTY_DEF", raising=False)
+    monkeypatch.delenv("ZERO_ONLY", raising=False)
+
+    yp.reload()
+    assert yp.plain_empty == ""  # type: ignore[attr-defined]
+    assert yp.plain_zero == ""  # type: ignore[attr-defined]
+    assert yp.allow_empty == ""  # type: ignore[attr-defined]
+    assert yp.opt_allow_empty is None  # type: ignore[attr-defined]
+    assert yp.empty_def == ""  # type: ignore[attr-defined]
+    assert yp.zero_only == ""  # type: ignore[attr-defined]
+
+    # Empty string in os.environ or .env fails E002 on bare !env, !env(str), !env(str)?,
+    # !env(str(max=10)), and !env(str;default=...)
+    for attr, var in (
+        ("bare_env", "BARE_ENV"),
+        ("str_env", "STR_ENV"),
+        ("opt_env", "OPT_ENV"),
+        ("max_env", "MAX_ENV"),
+        ("with_def", "DEF_ENV"),
+    ):
+        with pytest.raises(YamtypeError) as exc_info:
+            _ = getattr(yp, attr)
+        assert exc_info.value.diagnostics[0].code == "E002", attr
+        assert exc_info.value.diagnostics[0].value == f"<${var}>", attr
+
+    # Empty .env entry fails E002 on !env(str;default=fallback) rather than falling back to default
+    monkeypatch.delenv("DEF_ENV", raising=False)
+    (tmp_path / ".env").write_text("DEF_ENV=\nZERO_ONLY=\n", encoding="utf-8")
+    with pytest.raises(YamtypeError) as exc_def_dotenv_empty:
+        _ = yp.with_def  # type: ignore[attr-defined]
+    assert exc_def_dotenv_empty.value.diagnostics[0].code == "E002"
+    assert exc_def_dotenv_empty.value.diagnostics[0].value == "<$DEF_ENV>"
+
+    # !env(str)? still returns None when truly unset (absent from both os.environ and .env)
+    (tmp_path / ".env").write_text("ZERO_ONLY=\n", encoding="utf-8")
+    assert yp.opt_env is None  # type: ignore[attr-defined]
+    assert yp.with_def == "fallback"  # type: ignore[attr-defined]
+    monkeypatch.setenv("OPT_ENV", "")
+    with pytest.raises(YamtypeError) as exc_opt_empty:
+        _ = yp.opt_env  # type: ignore[attr-defined]
+    assert exc_opt_empty.value.diagnostics[0].code == "E002"
+
+    # !env(str(min=0))? distinguishes unset (None) from empty ("")
+    monkeypatch.setenv("OPT_ALLOW_EMPTY", "")
+    assert yp.opt_allow_empty == ""  # type: ignore[attr-defined]
+
+    # Reactive _EnvCell transitions: valid -> "" (E002) -> valid2
+    monkeypatch.setenv("STR_ENV", "first-secret")
+    assert yp.str_env == "first-secret"  # type: ignore[attr-defined]
+    monkeypatch.setenv("STR_ENV", "")
+    with pytest.raises(YamtypeError) as exc_reactive:
+        _ = yp.str_env  # type: ignore[attr-defined]
+    assert exc_reactive.value.diagnostics[0].code == "E002"
+    monkeypatch.setenv("STR_ENV", "second-secret")
+    assert yp.str_env == "second-secret"  # type: ignore[attr-defined]
+
+    # !env(str(max=0)) is rejected at parse time with E003
+    _write_cfg(tmp_path, "bad_max: !env(str(max=0)) MY_VAR\n")
+    res_max0 = check_project(root_env=str(tmp_path), env_name=None)
+    assert [d.code for d in res_max0.diagnostics] == ["E003"]
+
+    # Overlay literal "" over !env(str) fails E002; over !env(str(min=0)) and !str succeeds
+    _write_cfg(
+        tmp_path,
+        's: !str "hi"\ne_req: !env(str) E_REQ\ne_opt: !env(str(min=0)) E_OPT\n',
+    )
+    (tmp_path / "config.dev.yaml").write_text('s: ""\ne_opt: ""\n', encoding="utf-8")
+    loaded_dev = load_config_ir(root_env=str(tmp_path), env_name="dev")
+    assert {e.name: e.value for e in loaded_dev.root.entries if e.name in ("s", "e_opt")} == {
+        "s": "",
+        "e_opt": "",
+    }
+    (tmp_path / "config.bad.yaml").write_text('e_req: ""\n', encoding="utf-8")
+    res_ov_empty = check_project(root_env=str(tmp_path), env_name="bad", check_all_overlays=False)
+    assert [d.code for d in res_ov_empty.diagnostics] == ["E002"]
+    assert res_ov_empty.diagnostics[0].value == "<$E_REQ>"
 
 
 def test_project_settings_exclude_parsing_and_validation(tmp_path: Path) -> None:

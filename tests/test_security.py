@@ -1140,8 +1140,8 @@ def test_high3_parse_dotenv_hardening(tmp_path: Path, monkeypatch: pytest.Monkey
     )
 
     content = (
-        "PASS = #s3cr3t!\r\n"
-        "PASS_WITH_COMMENT = #s3cr3t!  # inline note\r"
+        "PASS = '#s3cr3t!'\r\n"
+        "PASS_WITH_COMMENT=#s3cr3t!  # inline note\r"
         f'TLS_PEM="{pem_key}"\n'
         f"GCP_SA_JSON='{gcp_json}' # trailing comment\n"
         'ESCAPED_END="value\\\\" # trailing escaped backslash\n'
@@ -1537,3 +1537,425 @@ def test_low5_and_low6_pure_yaml_and_hardened_workflows() -> None:
     assert urls["Homepage"] == "https://github.com/mrdanieltimms/yamtype"
     assert urls["Repository"] == "https://github.com/mrdanieltimms/yamtype"
     assert urls["Issues"] == "https://github.com/mrdanieltimms/yamtype/issues"
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "API_KEY=   # paste your key here",
+        "API_KEY=\t# paste your key here",
+        "API_KEY = #ENV_LINE_CANARY",
+        "API_KEY: ENV_LINE_CANARY",
+        "API_KEY ENV_LINE_CANARY",
+        "=ENV_LINE_CANARY",
+        "   =ENV_LINE_CANARY",
+        "export =ENV_LINE_CANARY",
+        "export ENV_LINE_CANARY",
+        "export",
+        "set API_KEY=ENV_LINE_CANARY",
+        "API KEY=ENV_LINE_CANARY",
+        "API\tKEY=ENV_LINE_CANARY",
+        "See https://example.com?a=ENV_LINE_CANARY",
+        "export API KEY=ENV_LINE_CANARY",
+        "export #ENV_LINE_CANARY=1",
+        "API\x00KEY=ENV_LINE_CANARY",
+        "API\x1b[31mKEY=ENV_LINE_CANARY",
+        "API\x7fKEY=ENV_LINE_CANARY",
+        "API\u200bKEY=ENV_LINE_CANARY",
+        "API\u202eKEY=ENV_LINE_CANARY",
+        "API\u00a0KEY=ENV_LINE_CANARY",
+        "\u00a0API_KEY=ENV_LINE_CANARY",
+        "\ufeffAPI_KEY=ENV_LINE_CANARY",
+    ],
+)
+def test_ambiguous_or_malformed_dotenv_line_fails_with_line_number_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, line: str
+) -> None:
+    monkeypatch.delenv("API_KEY", raising=False)
+    monkeypatch.setenv("YAMTYPE_DOTENV", "1")
+    _write_cfg(tmp_path / "config.yaml", "k: !env(str;default=dev-key) API_KEY\n")
+    _write(tmp_path / ".env", f"# header\n{line}\n")
+    res = check_project(root_env=str(tmp_path), env_name=None, strict_env=True)
+    assert [d.code for d in res.diagnostics] == ["E006"]
+    assert "line 2" in res.diagnostics[0].message
+    assert "CANARY" not in str(res.diagnostics[0])
+    assert "paste your key" not in str(res.diagnostics[0])
+    assert "https://example.com" not in str(res.diagnostics[0])
+
+
+def test_dotenv_multiline_line_number_tracking_and_valid_hash_values(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("API_KEY", raising=False)
+    monkeypatch.setenv("YAMTYPE_DOTENV", "1")
+    _write_cfg(tmp_path / "config.yaml", "k: !env(str) API_KEY\n")
+
+    # Multiline quoted secret on lines 1-3 followed by malformed line 4 reports exact line 4
+    _write(
+        tmp_path / ".env",
+        'PEM="PEM_SECRET_CANARY_L1\nPEM_SECRET_CANARY_L2\nPEM_SECRET_CANARY_L3"\n'
+        "set API_KEY=LINE4_CANARY\n",
+    )
+    res = check_project(root_env=str(tmp_path), env_name=None, strict_env=True)
+    assert [d.code for d in res.diagnostics] == ["E006"]
+    assert "line 4" in res.diagnostics[0].message
+    assert "CANARY" not in str(res.diagnostics[0])
+
+    # Unquoted # immediately after =, quoted #, and Unicode variable names remain valid
+    _write(
+        tmp_path / ".env",
+        "COLOR=#ff00aa\n"
+        "COLOR_WITH_NOTE=#ff00aa  # pink\n"
+        "QUOTED_HASH = '#s3cr3t!'\n"
+        'DQUOTED_HASH = "#s3cr3t!"\n'
+        "URL=https://example.com/a#frag\n"
+        "CAFÉ_KEY=ok\n",
+    )
+    parsed = dict(load_dotenv_map(tmp_path, True))
+    assert parsed == {
+        "COLOR": "#ff00aa",
+        "COLOR_WITH_NOTE": "#ff00aa",
+        "QUOTED_HASH": "#s3cr3t!",
+        "DQUOTED_HASH": "#s3cr3t!",
+        "URL": "https://example.com/a#frag",
+        "CAFÉ_KEY": "ok",
+    }
+
+
+def test_overlay_literal_over_env_key_is_redacted_in_repr_pickle_and_all_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import copy
+    import pickle
+
+    import yamtype as yp
+    from yamtype._cli import main as cli_main
+
+    canary = "OVERLAY_SECRET_CANARY_9876"
+    _write_cfg(
+        tmp_path / "config.yaml",
+        "top_key: !env(str) TOP_OV_KEY\n"
+        "s:\n"
+        "  key: !env(str) OV_KEY\n"
+        "  short: !env(str(max=3)) OV_SHORT\n"
+        "  port: !env(int(1;65535)) OV_PORT\n"
+        "  rate: !env(float(0.0;1.0)) OV_RATE\n"
+        "  flag: !env(bool) OV_FLAG\n"
+        "  mode: !env(enum(a;b)) OV_MODE\n"
+        "  day: !env(date) OV_DAY\n"
+        "  ts: !env(datetime) OV_TS\n"
+        "  cert: !env(path(exists)) OV_CERT\n"
+        "  url: !env(url) OV_URL\n",
+    )
+    _write(
+        tmp_path / "config.prod.yaml",
+        f"top_key: {canary}\ns:\n  key: {canary}\n",
+    )
+    monkeypatch.setenv("YAMTYPE_ROOT", str(tmp_path))
+    monkeypatch.setenv("YAMTYPE_ENV", "prod")
+    yp.reload()
+
+    assert yp.top_key == canary  # type: ignore[attr-defined]
+    assert yp.s.key == canary  # type: ignore[attr-defined]
+    s_repr = repr(yp.s)  # type: ignore[attr-defined]
+    assert canary not in s_repr
+    assert "key=<$OV_KEY>" in s_repr
+    assert "port=<$OV_PORT>" in s_repr
+    assert canary not in str(yp.to_dict())
+    assert yp.to_dict()["top_key"] == "<$TOP_OV_KEY>"
+    assert yp.to_dict(yp.s)["key"] == "<$OV_KEY>"  # type: ignore[attr-defined]
+
+    # Pickled/unpickled and deepcopied section preserves redaction in repr() and to_dict()
+    for cloned in (pickle.loads(pickle.dumps(yp.s)), copy.deepcopy(yp.s)):  # type: ignore[attr-defined]
+        assert canary not in repr(cloned)
+        assert "key=<$OV_KEY>" in repr(cloned)
+        assert yp.to_dict(cloned)["key"] == "<$OV_KEY>"
+
+    # Non-scalar or explicitly tagged overlay overrides over !env never leak canary
+    for non_scalar_yaml, expected_code in (
+        (f"s:\n  key:\n    - {canary}\n", "E002"),
+        (f"s:\n  key:\n    nested: {canary}\n", "E002"),
+        (f"s:\n  key: !str {canary}\n", "E008"),
+    ):
+        _write(tmp_path / "config.bad.yaml", non_scalar_yaml)
+        with pytest.raises(YamtypeError) as exc_ns:
+            load_config_ir(root_env=str(tmp_path), env_name="bad")
+        assert [d.code for d in exc_ns.value.diagnostics] == [expected_code]
+        assert canary not in str(exc_ns.value)
+        assert canary not in str(exc_ns.value.diagnostics)
+
+    # Every scalar failure mode in an overlay over !env redacts the literal in errors & CLI
+    bad_overrides = [
+        ('s:\n  key: ""\n', "<$OV_KEY>"),
+        (f"s:\n  short: {canary}\n", "<$OV_SHORT>"),
+        (f"s:\n  port: {canary}\n", "<$OV_PORT>"),
+        ('s:\n  port: "1234"\n', "<$OV_PORT>"),
+        ("s:\n  port: 99999\n", "<$OV_PORT>"),
+        (f"s:\n  rate: {canary}\n", "<$OV_RATE>"),
+        (f"s:\n  flag: {canary}\n", "<$OV_FLAG>"),
+        (f"s:\n  mode: {canary}\n", "<$OV_MODE>"),
+        (f"s:\n  day: {canary}\n", "<$OV_DAY>"),
+        (f"s:\n  ts: {canary}\n", "<$OV_TS>"),
+        (f"s:\n  cert: /missing/{canary}.pem\n", "<$OV_CERT>"),
+        (f"s:\n  url: https://user:{canary}@bad host/\n", "<$OV_URL>"),
+    ]
+    for ov_yaml, expected_token in bad_overrides:
+        _write(tmp_path / "config.bad.yaml", ov_yaml)
+        with pytest.raises(YamtypeError) as exc:
+            load_config_ir(root_env=str(tmp_path), env_name="bad")
+        assert canary not in str(exc.value)
+        assert canary not in str(exc.value.diagnostics)
+        assert expected_token in exc.value.diagnostics[0].message
+        assert exc.value.diagnostics[0].value == expected_token
+
+        # Also verify non-active overlay checked by check_project(check_all_overlays=True)
+        res_all = check_project(root_env=str(tmp_path), env_name=None, check_all_overlays=True)
+        assert [d.code for d in res_all.diagnostics] == ["E002"]
+        assert canary not in str(res_all.diagnostics)
+        assert expected_token in res_all.diagnostics[0].message
+
+    # Verify CLI check --json never leaks bad overlay literal either
+    _write(tmp_path / "config.bad.yaml", f"s:\n  port: {canary}\n")
+    monkeypatch.delenv("YAMTYPE_ENV", raising=False)
+    import io
+
+    buf = io.StringIO()
+    old_stdout = sys.stdout
+    try:
+        sys.stdout = buf
+        rc = cli_main(["check", "--json"])
+    finally:
+        sys.stdout = old_stdout
+    assert rc == 1
+    out_json = buf.getvalue()
+    assert canary not in out_json
+    assert "<$OV_PORT>" in out_json
+
+
+def test_interrupt_mid_dotenv_read_parse_and_validate_scrubs_all_frame_locals(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """KeyboardInterrupt mid-.env read/parse/validate must leave zero secrets in frame locals."""
+    import linecache
+    import re
+    from types import FrameType
+
+    from yamtype._env import _RedactedEnvMap
+    from yamtype._grammar import EnvSpec, IntSpec, PathSpec, StrSpec, UrlSpec
+    from yamtype._runtime import _EnvCell
+
+    monkeypatch.delenv("YAMTYPE_DOTENV", raising=False)
+    monkeypatch.delenv("PLAIN", raising=False)
+    monkeypatch.delenv("NUM_SECRET", raising=False)
+    monkeypatch.delenv("PATH_SECRET", raising=False)
+
+    canary = "INTERRUPT_MID_READ_CANARY_887766"
+    num_canary = "88776655"
+    dotenv_path = tmp_path / ".env"
+    dotenv_path.write_text(
+        f'export MULTI="{canary}_L1\n{canary}_L2"\n'
+        f"PLAIN={canary}_PLAIN # note\n"
+        f"NUM_SECRET={num_canary}\n"
+        f"PATH_SECRET=/tmp/{canary}\n",
+        encoding="utf-8",
+    )
+    src_root = str(_SRC_PKG.resolve())
+
+    def _contains_secret(obj: object, needle: str = canary) -> bool:
+        if needle in repr(obj):
+            return True
+        if isinstance(obj, re.Match) and needle in str(obj.string):
+            return True
+        if isinstance(obj, dict):
+            return any(
+                _contains_secret(k, needle) or _contains_secret(v, needle) for k, v in obj.items()
+            )
+        if (
+            isinstance(obj, list)
+            and all(isinstance(x, str) for x in obj)
+            and needle in "".join(obj)
+        ):
+            return True
+        if isinstance(obj, (list, tuple, set)):
+            return any(_contains_secret(item, needle) for item in obj)
+        return False
+
+    def _assert_yamtype_frames_clean(
+        exc: BaseException, expected_func: str, needle: str = canary
+    ) -> None:
+        tb = exc.__traceback__
+        seen_yamtype_funcs: set[str] = set()
+        while tb is not None:
+            filename = str(Path(tb.tb_frame.f_code.co_filename).resolve())
+            if filename.startswith(src_root):
+                fname = tb.tb_frame.f_code.co_name
+                seen_yamtype_funcs.add(fname)
+                for local_name, local_val in tb.tb_frame.f_locals.items():
+                    # Must never raise AttributeError on uninitialized repr() either
+                    assert not _contains_secret(local_val, needle), (
+                        f"Secret leaked in {fname}() local {local_name!r}: {local_val!r}"
+                    )
+            tb = tb.tb_next
+        assert expected_func in seen_yamtype_funcs, (
+            f"Expected {expected_func!r} in unwound yamtype frames: {seen_yamtype_funcs}"
+        )
+
+    def _run_with_interrupt(
+        target_func: str,
+        trigger_var: str | None,
+        call: object,
+        *,
+        needle: str = canary,
+    ) -> None:
+        assert callable(call)
+        fired = False
+
+        def tracer(frame: FrameType, event: str, arg: object) -> object:
+            nonlocal fired
+            del arg
+            if (
+                not fired
+                and event == "line"
+                and frame.f_code.co_name == target_func
+                and str(Path(frame.f_code.co_filename).resolve()).startswith(src_root)
+                and linecache.getline(frame.f_code.co_filename, frame.f_lineno).strip() != "try:"
+                and (
+                    trigger_var is None
+                    or (
+                        trigger_var in frame.f_locals
+                        and _contains_secret(frame.f_locals[trigger_var], needle)
+                    )
+                )
+            ):
+                fired = True
+                raise KeyboardInterrupt("simulated mid-operation interrupt")
+            return tracer
+
+        sys.settrace(tracer)
+        try:
+            with pytest.raises(KeyboardInterrupt) as exc_info:
+                call()
+        finally:
+            sys.settrace(None)
+        assert fired, f"Tracer never observed {trigger_var!r} in {target_func}()"
+        _assert_yamtype_frames_clean(exc_info.value, target_func, needle)
+
+    env_str_spec = EnvSpec(inner=StrSpec(min_len=1))
+
+    # Full resolve_env_value -> lookup_dotenv_raw_with_sig -> _read_and_parse_dotenv -> ...
+    for func_name, var_name in (
+        ("safe_read_file_bytes", "raw"),
+        ("_read_and_parse_dotenv", "raw_bytes"),
+        ("_read_and_parse_dotenv", "text"),
+        ("_parse_dotenv_internal", "text"),
+        ("_parse_dotenv_internal", "cleaned"),
+        ("_parse_dotenv_internal", "export_match"),
+        ("_parse_dotenv_internal", "buf"),
+        ("_parse_dotenv_internal", "result"),
+        ("_parse_dotenv_internal", "val"),
+        ("_parse_dotenv_internal", "comment_match"),
+        ("__contains__", None),
+        ("__getitem__", None),
+        ("validate_scalar_text", "raw"),
+        ("_try_resolve_env_scalar", "raw_val"),
+        ("resolve_env_with_fingerprint", "res"),
+        ("resolve_env_value", "val"),
+    ):
+        _run_with_interrupt(
+            func_name,
+            var_name,
+            lambda: resolve_env_value("PLAIN", env_str_spec, tmp_path, True),
+        )
+
+    # _RedactedEnvMap.__init__ interrupted before _data is set: repr() must not crash or leak
+    raw_secret_dict = {"API_KEY": canary}
+    _run_with_interrupt(
+        "__init__",
+        "data",
+        lambda: _RedactedEnvMap(raw_secret_dict),
+    )
+    # Missing key lookup on _RedactedEnvMap must not expose raw dict in __getitem__ frame locals
+    redacted_map = _RedactedEnvMap({"API_KEY": canary})
+    with pytest.raises(KeyError) as key_exc:
+        _ = redacted_map["MISSING_KEY"]
+    _assert_yamtype_frames_clean(key_exc.value, "__getitem__")
+
+    # Direct load_dotenv_map path
+    _run_with_interrupt(
+        "_parse_dotenv_internal",
+        "result",
+        lambda: load_dotenv_map(tmp_path, True),
+    )
+
+    # IntSpec numeric bounds check and PathSpec validation scrub numeric/path secrets
+    _run_with_interrupt(
+        "_check_numeric_bounds",
+        "val",
+        lambda: resolve_env_value(
+            "NUM_SECRET",
+            EnvSpec(inner=IntSpec(ge=1, le=999_999_999)),
+            tmp_path,
+            True,
+        ),
+        needle=num_canary,
+    )
+    _run_with_interrupt(
+        "validate_scalar_text",
+        "p",
+        lambda: resolve_env_value("PATH_SECRET", EnvSpec(inner=PathSpec()), tmp_path, True),
+    )
+
+    # os.environ UrlSpec validation interrupted in has_control_or_format_char and urlsplit
+    monkeypatch.setenv("URL_SECRET_VAR", f"https://user:{canary}@example.com/path")
+    _run_with_interrupt(
+        "has_control_or_format_char",
+        "text",
+        lambda: resolve_env_value("URL_SECRET_VAR", EnvSpec(inner=UrlSpec()), tmp_path, False),
+    )
+    _run_with_interrupt(
+        "validate_scalar_text",
+        "parsed",
+        lambda: resolve_env_value("URL_SECRET_VAR", EnvSpec(inner=UrlSpec()), tmp_path, False),
+    )
+
+    # _EnvCell.resolve() uncached and cached hit scrub `val` and `hit`
+    cell = _EnvCell("PLAIN", env_str_spec, str(tmp_path), True)
+    _run_with_interrupt("resolve", "val", cell.resolve)
+    assert cell.resolve() == f"{canary}_PLAIN"
+    _run_with_interrupt("resolve", "hit", cell.resolve)
+
+    # Overlay literal over !env interrupted inside validate_yaml_node scrubs raw_val/plain_val
+    _write_cfg(tmp_path / "config.yaml", "s:\n  key: !env(str) OV_KEY\n")
+    _write(tmp_path / "config.prod.yaml", f"s:\n  key: {canary}\n")
+    fired_ov = False
+
+    def _ov_tracer(frame: FrameType, event: str, arg: object) -> object:
+        nonlocal fired_ov
+        del arg
+        if (
+            not fired_ov
+            and event == "line"
+            and frame.f_code.co_name == "validate_yaml_node"
+            and str(Path(frame.f_code.co_filename).resolve()).startswith(src_root)
+            and frame.f_locals.get("raw_val") == canary
+        ):
+            fired_ov = True
+            raise KeyboardInterrupt("simulated mid-overlay interrupt")
+        return _ov_tracer
+
+    sys.settrace(_ov_tracer)
+    try:
+        with pytest.raises(KeyboardInterrupt) as ov_exc:
+            load_config_ir(root_env=str(tmp_path), env_name="prod")
+    finally:
+        sys.settrace(None)
+    assert fired_ov
+    tb = ov_exc.value.__traceback__
+    checked_vyn = False
+    while tb is not None:
+        if tb.tb_frame.f_code.co_name == "validate_yaml_node":
+            checked_vyn = True
+            assert tb.tb_frame.f_locals.get("raw_val") in (None, "")
+            assert tb.tb_frame.f_locals.get("plain_val") in (None, "")
+        tb = tb.tb_next
+    assert checked_vyn

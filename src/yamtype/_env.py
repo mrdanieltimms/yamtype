@@ -6,6 +6,7 @@ import os
 import re
 import stat
 import tomllib
+import unicodedata
 from collections.abc import Iterator, Mapping
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import BinaryIO, NamedTuple, NoReturn, cast
@@ -16,9 +17,12 @@ MAX_CONFIG_FILE_BYTES: int = 10 * 1024 * 1024  # 10 MiB
 
 _EXPORT_PREFIX_RE = re.compile(r"export[ \t]+")
 _INLINE_COMMENT_RE = re.compile(r"[ \t]#")
+_WHITESPACE_RE = re.compile(r"\s")
 _UNESCAPES: dict[str, str] = {"n": "\n", "r": "\r", "t": "\t", '"': '"', "\\": "\\"}
 _DOTENV_FALSE_VALUES: frozenset[str] = frozenset({"0", "false", "no", "off"})
 _DOTENV_TRUE_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
+_EMPTY_DICT: dict[str, str] = {}
+_EMPTY_PATH: Path = Path()
 
 
 class _RedactedEnvMap(Mapping[str, str]):
@@ -27,27 +31,29 @@ class _RedactedEnvMap(Mapping[str, str]):
     __slots__ = ("_data",)
 
     def __init__(self, data: Mapping[str, str]) -> None:
-        object.__setattr__(self, "_data", dict(data))
+        try:
+            object.__setattr__(self, "_data", dict(data))
+        finally:
+            data = _EMPTY_DICT
 
     def __getitem__(self, key: str) -> str:
-        data: dict[str, str] = object.__getattribute__(self, "_data")
-        return data[key]
+        return cast(dict[str, str], object.__getattribute__(self, "_data"))[key]
 
     def __iter__(self) -> Iterator[str]:
-        data: dict[str, str] = object.__getattribute__(self, "_data")
-        return iter(data)
+        return iter(cast(dict[str, str], object.__getattribute__(self, "_data")))
 
     def __len__(self) -> int:
-        data: dict[str, str] = object.__getattribute__(self, "_data")
-        return len(data)
+        return len(cast(dict[str, str], object.__getattribute__(self, "_data")))
 
     def __contains__(self, key: object) -> bool:
-        data: dict[str, str] = object.__getattribute__(self, "_data")
-        return key in data
+        return key in cast(dict[str, str], object.__getattribute__(self, "_data"))
 
     def __repr__(self) -> str:
-        data: dict[str, str] = object.__getattribute__(self, "_data")
-        return f"<_RedactedEnvMap({len(data)} keys)>"
+        try:
+            count = len(cast(dict[str, str], object.__getattribute__(self, "_data")))
+        except AttributeError:
+            return "<_RedactedEnvMap(uninitialized)>"
+        return f"<_RedactedEnvMap({count} keys)>"
 
     def __str__(self) -> str:
         return self.__repr__()
@@ -66,6 +72,27 @@ def _raise_e006(message: str, *, file: str | None = None) -> NoReturn:
     raise_yamtype_error(Diagnostic(code="E006", message=message, file=file))
 
 
+def has_control_or_format_char(text: str) -> bool:
+    """Return True if text contains ASCII control chars, DEL, or Unicode Cc/Cf chars."""
+    try:
+        for ch in text:
+            if ord(ch) < 0x20 or ord(ch) == 0x7F or unicodedata.category(ch) in ("Cc", "Cf"):
+                return True
+        return False
+    finally:
+        text = ch = ""
+
+
+def is_valid_env_var_name(name: str) -> bool:
+    """Return True if name is a valid environment variable identifier."""
+    return bool(
+        name
+        and "=" not in name
+        and not _WHITESPACE_RE.search(name)
+        and not has_control_or_format_char(name)
+    )
+
+
 def is_existing_non_dir(path: Path) -> bool:
     """Return True if path exists (without following symlinks) and is not a real directory."""
     return os.path.lexists(path) and (path.is_symlink() or not path.is_dir())
@@ -78,6 +105,8 @@ def check_not_symlink_loop(path: Path) -> None:
     except OSError as exc:
         if exc.errno == errno.ELOOP or getattr(exc, "winerror", None) == 1921:
             raise
+    finally:
+        path = _EMPTY_PATH
 
 
 class SafeOpenResult(NamedTuple):
@@ -143,8 +172,14 @@ def open_safe_regular_file(
                 f"Refusing to read {label}: file exceeds maximum size of {max_bytes} bytes",
                 is_contained_regular=True,
             )
-        fh = os.fdopen(fd, "rb")
+        fh_fd = fd
         fd = None
+        try:
+            fh = os.fdopen(fh_fd, "rb")
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.close(fh_fd)
+            raise
         return SafeOpenResult(fh, None, is_contained_regular=True)
     except OSError:
         return SafeOpenResult(None, f"Failed to read {label}", is_contained_regular=True)
@@ -172,142 +207,186 @@ def safe_read_file_bytes(
     )
     if opened.error is not None or opened.fh is None:
         return None, opened.error or f"Failed to read {label}"
+    raw: bytes | None = None
     try:
         with opened.fh:
             raw = opened.fh.read(max_bytes + 1)
+
+        if len(raw) > max_bytes:
+            return (
+                None,
+                f"Refusing to read {label}: file exceeds maximum size of {max_bytes} bytes",
+            )
+        return raw, None
     except OSError:
         return None, f"Failed to read {label}"
-
-    if len(raw) > max_bytes:
-        return None, f"Refusing to read {label}: file exceeds maximum size of {max_bytes} bytes"
-    return raw, None
+    finally:
+        raw = None
 
 
 def _parse_dotenv_internal(text: str) -> tuple[dict[str, str] | None, str | None]:
     """Parse .env text without raising; returns (mapping, None) or (None, redacted_error)."""
-    result: dict[str, str] = {}
-    cleaned = text.removeprefix("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
-    n = len(cleaned)
-    i = 0
-    line_no = 1
+    try:
+        result: dict[str, str] = {}
+        cleaned: str | None = None
+        export_match: re.Match[str] | None = None
+        comment_match: re.Match[str] | None = None
+        key: str | None = None
+        buf: list[str] | None = None
+        parsed_val: str | None = None
+        trailing: str | None = None
+        stripped_tail: str | None = None
+        val: str | None = None
+        unquoted: str | None = None
+        first_ch = ""
+        ch = ""
+        cleaned = text.removeprefix("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+        n = len(cleaned)
+        i = 0
+        line_no = 1
 
-    while i < n:
-        while i < n and cleaned[i] in (" ", "\t"):
-            i += 1
-        if i >= n:
-            break
-        if cleaned[i] == "\n":
-            i += 1
-            line_no += 1
-            continue
-        if cleaned[i] == "#":
+        while i < n:
+            while i < n and cleaned[i] in (" ", "\t"):
+                i += 1
+            if i >= n:
+                break
+            if cleaned[i] == "\n":
+                i += 1
+                line_no += 1
+                continue
+            if cleaned[i] == "#":
+                eol = cleaned.find("\n", i)
+                if eol == -1:
+                    break
+                i = eol + 1
+                line_no += 1
+                continue
+
+            entry_line = line_no
             eol = cleaned.find("\n", i)
             if eol == -1:
-                break
-            i = eol + 1
-            line_no += 1
-            continue
+                eol = n
 
-        entry_line = line_no
-        eol = cleaned.find("\n", i)
-        if eol == -1:
-            eol = n
+            export_match = _EXPORT_PREFIX_RE.match(cleaned, i, eol)
+            if export_match is not None:
+                i = export_match.end()
+                while i < eol and cleaned[i] in (" ", "\t"):
+                    i += 1
 
-        export_match = _EXPORT_PREFIX_RE.match(cleaned, i, eol)
-        if export_match is not None:
-            i = export_match.end()
-            while i < eol and cleaned[i] in (" ", "\t"):
-                i += 1
-
-        eq = cleaned.find("=", i, eol)
-        if eq == -1:
-            i = eol + 1 if eol < n else n
-            line_no += 1
-            continue
-
-        key = cleaned[i:eq].strip(" \t")
-        if not key:
-            i = eol + 1 if eol < n else n
-            line_no += 1
-            continue
-
-        val_start = eq + 1
-        while val_start < eol and cleaned[val_start] in (" ", "\t"):
-            val_start += 1
-
-        if val_start == eol:
-            result[key] = ""
-            i = eol + 1 if eol < n else n
-            line_no += 1
-            continue
-
-        first_ch = cleaned[val_start]
-        if first_ch in ('"', "'"):
-            quote = first_ch
-            j = val_start + 1
-            closed = False
-            if quote == '"':
-                buf: list[str] = []
-                while j < n:
-                    ch = cleaned[j]
-                    if ch == "\\" and j + 1 < n and cleaned[j + 1] in _UNESCAPES:
-                        buf.append(_UNESCAPES[cleaned[j + 1]])
-                        j += 2
-                        continue
-                    if ch == '"':
-                        closed = True
-                        break
-                    if ch == "\n":
-                        line_no += 1
-                    buf.append(ch)
-                    j += 1
-                parsed_val = "".join(buf)
-            else:
-                while j < n:
-                    ch = cleaned[j]
-                    if ch == "'":
-                        closed = True
-                        break
-                    if ch == "\n":
-                        line_no += 1
-                    j += 1
-                parsed_val = cleaned[val_start + 1 : j]
-
-            if not closed:
+            eq = cleaned.find("=", i, eol)
+            key = cleaned[i:eq].strip(" \t") if eq != -1 else ""
+            if not key:
+                result.clear()
+                return None, f"Malformed .env syntax on line {entry_line}: expected KEY=VALUE"
+            if not is_valid_env_var_name(key) or key.startswith("#"):
+                result.clear()
                 return (
                     None,
-                    f"Malformed .env syntax: unclosed {quote} quote starting on line {entry_line}",
+                    f"Malformed .env syntax on line {entry_line}: invalid variable name before '='",
                 )
 
-            close_eol = cleaned.find("\n", j + 1)
-            if close_eol == -1:
-                close_eol = n
-            trailing = cleaned[j + 1 : close_eol]
-            if trailing:
-                stripped_tail = trailing.lstrip(" \t")
-                if stripped_tail and not (
-                    trailing[0] in (" ", "\t") and stripped_tail.startswith("#")
-                ):
+            val_start = eq + 1
+            while val_start < eol and cleaned[val_start] in (" ", "\t"):
+                val_start += 1
+
+            if val_start == eol:
+                result[key] = ""
+                i = eol + 1 if eol < n else n
+                line_no += 1
+                continue
+
+            first_ch = cleaned[val_start]
+            if first_ch == "#" and val_start > eq + 1:
+                result.clear()
+                return (
+                    None,
+                    f"Malformed .env syntax on line {entry_line}: "
+                    "ambiguous '#' after '= '; quote the value, or remove the comment",
+                )
+            if first_ch in ('"', "'"):
+                quote = first_ch
+                j = val_start + 1
+                closed = False
+                if quote == '"':
+                    buf = []
+                    while j < n:
+                        ch = cleaned[j]
+                        if ch == "\\" and j + 1 < n and cleaned[j + 1] in _UNESCAPES:
+                            buf.append(_UNESCAPES[cleaned[j + 1]])
+                            j += 2
+                            continue
+                        if ch == '"':
+                            closed = True
+                            break
+                        if ch == "\n":
+                            line_no += 1
+                        buf.append(ch)
+                        j += 1
+                    parsed_val = "".join(buf)
+                    buf = None
+                else:
+                    while j < n:
+                        ch = cleaned[j]
+                        if ch == "'":
+                            closed = True
+                            break
+                        if ch == "\n":
+                            line_no += 1
+                        j += 1
+                    parsed_val = cleaned[val_start + 1 : j]
+
+                if not closed:
+                    result.clear()
                     return (
                         None,
-                        f"Malformed .env syntax on line {line_no}: "
-                        "unexpected characters after closing quote",
+                        f"Malformed .env syntax: unclosed {quote} quote starting on line "
+                        f"{entry_line}",
                     )
 
-            result[key] = parsed_val
-            i = close_eol + 1 if close_eol < n else n
-            if close_eol < n:
-                line_no += 1
-            continue
+                close_eol = cleaned.find("\n", j + 1)
+                if close_eol == -1:
+                    close_eol = n
+                trailing = cleaned[j + 1 : close_eol]
+                if trailing:
+                    stripped_tail = trailing.lstrip(" \t")
+                    if stripped_tail and not (
+                        trailing[0] in (" ", "\t") and stripped_tail.startswith("#")
+                    ):
+                        result.clear()
+                        return (
+                            None,
+                            f"Malformed .env syntax on line {line_no}: "
+                            "unexpected characters after closing quote",
+                        )
 
-        val = cleaned[val_start:eol]
-        comment_match = _INLINE_COMMENT_RE.search(val)
-        unquoted = val[: comment_match.start()] if comment_match is not None else val
-        result[key] = unquoted.rstrip(" \t")
-        i = eol + 1 if eol < n else n
-        line_no += 1
+                result[key] = parsed_val
+                parsed_val = trailing = stripped_tail = None
+                i = close_eol + 1 if close_eol < n else n
+                if close_eol < n:
+                    line_no += 1
+                continue
 
-    return result, None
+            val = cleaned[val_start:eol]
+            comment_match = _INLINE_COMMENT_RE.search(val)
+            unquoted = val[: comment_match.start()] if comment_match is not None else val
+            result[key] = unquoted.rstrip(" \t")
+            val = unquoted = comment_match = None
+            i = eol + 1 if eol < n else n
+            line_no += 1
+
+        return result, None
+    except BaseException:
+        partial = locals().get("result")
+        if isinstance(partial, dict):
+            partial.clear()
+        raise
+    finally:
+        text = first_ch = ch = ""
+        result = {}
+        partial = None
+        cleaned = export_match = comment_match = key = buf = parsed_val = trailing = (
+            stripped_tail
+        ) = val = unquoted = None
 
 
 def _parse_dotenv_flag_str(raw: str | None) -> bool | None:
@@ -620,21 +699,34 @@ def _read_and_parse_dotenv(
     dotenv_path: Path,
     config_root: Path,
 ) -> tuple[_RedactedEnvMap | None, str | None]:
-    raw_bytes, read_err = safe_read_file_bytes(
-        dotenv_path,
-        config_root,
-        label=".env file",
-    )
-    if read_err is not None or raw_bytes is None:
-        return None, read_err or "Failed to read .env file"
+    raw_bytes: bytes | None = None
+    text: str | None = None
+    parsed: dict[str, str] | None = None
     try:
+        raw_bytes, read_err = safe_read_file_bytes(
+            dotenv_path,
+            config_root,
+            label=".env file",
+        )
+        if read_err is not None or raw_bytes is None:
+            return None, read_err or "Failed to read .env file"
         text = raw_bytes.decode("utf-8-sig")
+        raw_bytes = None
+        parsed, parse_err = _parse_dotenv_internal(text)
+        text = None
+        if parse_err is not None or parsed is None:
+            return None, parse_err or "Malformed .env syntax"
+        env_map = _RedactedEnvMap(parsed)
+        parsed.clear()
+        parsed = None
+        return env_map, None
     except UnicodeDecodeError:
         return None, "Failed to read .env file as UTF-8"
-    parsed, parse_err = _parse_dotenv_internal(text)
-    if parse_err is not None or parsed is None:
-        return None, parse_err or "Malformed .env syntax"
-    return _RedactedEnvMap(parsed), None
+    finally:
+        raw_bytes = text = None
+        if parsed is not None:
+            parsed.clear()
+            parsed = None
 
 
 def load_dotenv_map(config_root: Path, dotenv_setting: bool | str) -> Mapping[str, str]:
@@ -740,6 +832,4 @@ def lookup_dotenv_raw_with_sig(
             return True, raw_val, fp
         return False, None, fp
     finally:
-        dotenv_map = None
-        env_file_map = None
-        raw_val = None
+        dotenv_map = env_file_map = raw_val = None

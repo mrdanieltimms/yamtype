@@ -5,15 +5,20 @@ import hashlib
 import math
 import os
 import re
-import unicodedata
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import NamedTuple, cast
-from urllib.parse import urlsplit
+from urllib.parse import SplitResult, urlsplit
 
 from ruamel.yaml.nodes import MappingNode, Node, ScalarNode, SequenceNode
 
-from ._env import check_not_symlink_loop, dotenv_file_signature, lookup_dotenv_raw_with_sig
+from ._env import (
+    check_not_symlink_loop,
+    dotenv_file_signature,
+    has_control_or_format_char,
+    is_valid_env_var_name,
+    lookup_dotenv_raw_with_sig,
+)
 from ._grammar import (
     FLOAT_RE,
     INT_RE,
@@ -157,27 +162,24 @@ def _with_nullable(spec: ScalarSpec, nullable: bool) -> ScalarSpec:
     return spec._replace(nullable=nullable)
 
 
-def _has_control_or_format_char(text: str) -> bool:
-    return any(
-        ord(ch) < 0x20 or ord(ch) == 0x7F or unicodedata.category(ch) in ("Cc", "Cf") for ch in text
-    )
-
-
 def _check_numeric_bounds(
     val: int | float,
     spec: IntSpec | FloatSpec,
     type_label: str,
     shown: str,
 ) -> _ScalarValidationResult | None:
-    if spec.ge is not None and val < spec.ge:
-        return _fail_scalar(f"{type_label} {shown} must be >= {spec.ge}")
-    if spec.gt is not None and val <= spec.gt:
-        return _fail_scalar(f"{type_label} {shown} must be > {spec.gt}")
-    if spec.le is not None and val > spec.le:
-        return _fail_scalar(f"{type_label} {shown} must be <= {spec.le}")
-    if spec.lt is not None and val >= spec.lt:
-        return _fail_scalar(f"{type_label} {shown} must be < {spec.lt}")
-    return None
+    try:
+        if spec.ge is not None and val < spec.ge:
+            return _fail_scalar(f"{type_label} {shown} must be >= {spec.ge}")
+        if spec.gt is not None and val <= spec.gt:
+            return _fail_scalar(f"{type_label} {shown} must be > {spec.gt}")
+        if spec.le is not None and val > spec.le:
+            return _fail_scalar(f"{type_label} {shown} must be <= {spec.le}")
+        if spec.lt is not None and val >= spec.lt:
+            return _fail_scalar(f"{type_label} {shown} must be < {spec.lt}")
+        return None
+    finally:
+        val = 0
 
 
 def validate_env_var_name(
@@ -206,12 +208,7 @@ def validate_env_var_name(
             "Null is not a valid environment variable name for '!env'",
             value=raw_val,
         )
-    if (
-        not raw_val
-        or "=" in raw_val
-        or _WHITESPACE_RE.search(raw_val)
-        or _has_control_or_format_char(raw_val)
-    ):
+    if not is_valid_env_var_name(raw_val):
         return None, pos_ctx.diag(
             "E002",
             f"Invalid environment variable name {raw_val!r}",
@@ -240,100 +237,95 @@ def validate_scalar_text(
     `is_plain_yaml`: True for unquoted YAML scalar, False for quoted/block YAML scalar,
     None for non-YAML string sources (environment variables or `default=`).
     """
-    display = f"<${redact_var}>" if redact_var is not None else repr(raw)
-
-    if isinstance(spec, StrSpec):
-        if spec.min_len is not None and len(raw) < spec.min_len:
-            if redact_var is not None:
+    try:
+        display = f"<${redact_var}>" if redact_var is not None else repr(raw)
+        val_i: int | None = None
+        val_f: float | None = None
+        normalized: str | None = None
+        p: Path | None = None
+        raw_target: Path | None = None
+        parsed: SplitResult | None = None
+        hostname: str | None = None
+        if isinstance(spec, StrSpec):
+            if spec.min_len is not None and len(raw) < spec.min_len:
+                if redact_var is not None:
+                    return _fail_scalar(
+                        f"String {display} is shorter than minimum length {spec.min_len}"
+                    )
                 return _fail_scalar(
-                    f"String {display} is shorter than minimum length {spec.min_len}"
+                    f"String {display} has length {len(raw)}, expected >= {spec.min_len}"
                 )
-            return _fail_scalar(
-                f"String {display} has length {len(raw)}, expected >= {spec.min_len}"
-            )
-        if spec.max_len is not None and len(raw) > spec.max_len:
-            if redact_var is not None:
-                return _fail_scalar(f"String {display} exceeds maximum length {spec.max_len}")
-            return _fail_scalar(
-                f"String {display} has length {len(raw)}, expected <= {spec.max_len}"
-            )
-        return _ScalarValidationResult(ok=True, value=raw)
+            if spec.max_len is not None and len(raw) > spec.max_len:
+                if redact_var is not None:
+                    return _fail_scalar(f"String {display} exceeds maximum length {spec.max_len}")
+                return _fail_scalar(
+                    f"String {display} has length {len(raw)}, expected <= {spec.max_len}"
+                )
+            return _ScalarValidationResult(ok=True, value=raw)
 
-    if isinstance(spec, IntSpec):
-        if is_plain_yaml is False:
-            return _fail_scalar(f"Expected unquoted base-10 integer, got quoted {display}")
-        if not INT_RE.fullmatch(raw):
-            return _fail_scalar(f"Expected base-10 integer, got {display}")
-        try:
+        if isinstance(spec, IntSpec):
+            if is_plain_yaml is False:
+                return _fail_scalar(f"Expected unquoted base-10 integer, got quoted {display}")
+            if not INT_RE.fullmatch(raw):
+                return _fail_scalar(f"Expected base-10 integer, got {display}")
             val_i = int(raw)
-        except ValueError:
-            return _fail_scalar(f"Integer {display} is out of convertible range")
-        shown = display if redact_var is not None else str(val_i)
-        bound_err = _check_numeric_bounds(val_i, spec, "Integer", shown)
-        if bound_err is not None:
-            return bound_err
-        return _ScalarValidationResult(ok=True, value=val_i)
+            shown = display if redact_var is not None else str(val_i)
+            bound_err = _check_numeric_bounds(val_i, spec, "Integer", shown)
+            if bound_err is not None:
+                return bound_err
+            return _ScalarValidationResult(ok=True, value=val_i)
 
-    if isinstance(spec, FloatSpec):
-        if is_plain_yaml is False:
-            return _fail_scalar(f"Expected unquoted number, got quoted {display}")
-        if not FLOAT_RE.fullmatch(raw):
-            return _fail_scalar(f"Expected finite number, got {display}")
-        try:
+        if isinstance(spec, FloatSpec):
+            if is_plain_yaml is False:
+                return _fail_scalar(f"Expected unquoted number, got quoted {display}")
+            if not FLOAT_RE.fullmatch(raw):
+                return _fail_scalar(f"Expected finite number, got {display}")
             val_f = float(raw)
-        except (ValueError, OverflowError):
-            return _fail_scalar(f"Expected finite number, got {display}")
-        if not math.isfinite(val_f):
-            return _fail_scalar(f"Expected finite number, got {display}")
-        shown = display if redact_var is not None else str(val_f)
-        bound_err = _check_numeric_bounds(val_f, spec, "Float", shown)
-        if bound_err is not None:
-            return bound_err
-        return _ScalarValidationResult(ok=True, value=val_f)
+            if not math.isfinite(val_f):
+                return _fail_scalar(f"Expected finite number, got {display}")
+            shown = display if redact_var is not None else str(val_f)
+            bound_err = _check_numeric_bounds(val_f, spec, "Float", shown)
+            if bound_err is not None:
+                return bound_err
+            return _ScalarValidationResult(ok=True, value=val_f)
 
-    if isinstance(spec, BoolSpec):
-        if is_plain_yaml is False:
-            return _fail_scalar(
-                f"Expected unquoted boolean 'true' or 'false', got quoted {display}"
-            )
-        if raw == "true":
-            return _ScalarValidationResult(ok=True, value=True)
-        if raw == "false":
-            return _ScalarValidationResult(ok=True, value=False)
-        return _fail_scalar(f"Expected lowercase 'true' or 'false', got {display}")
+        if isinstance(spec, BoolSpec):
+            if is_plain_yaml is False:
+                return _fail_scalar(
+                    f"Expected unquoted boolean 'true' or 'false', got quoted {display}"
+                )
+            if raw == "true":
+                return _ScalarValidationResult(ok=True, value=True)
+            if raw == "false":
+                return _ScalarValidationResult(ok=True, value=False)
+            return _fail_scalar(f"Expected lowercase 'true' or 'false', got {display}")
 
-    if isinstance(spec, EnumSpec):
-        if raw not in spec.choices:
-            choices_str = ", ".join(repr(c) for c in spec.choices)
-            return _fail_scalar(f"Value {display} is not one of ({choices_str})")
-        return _ScalarValidationResult(ok=True, value=raw)
+        if isinstance(spec, EnumSpec):
+            if raw not in spec.choices:
+                choices_str = ", ".join(repr(c) for c in spec.choices)
+                return _fail_scalar(f"Value {display} is not one of ({choices_str})")
+            return _ScalarValidationResult(ok=True, value=raw)
 
-    if isinstance(spec, DateSpec):
-        if not _DATE_RE.fullmatch(raw):
-            return _fail_scalar(f"Invalid ISO date {display}: expected YYYY-MM-DD")
-        try:
+        if isinstance(spec, DateSpec):
+            if not _DATE_RE.fullmatch(raw):
+                return _fail_scalar(f"Invalid ISO date {display}: expected YYYY-MM-DD")
             return _ScalarValidationResult(ok=True, value=dt.date.fromisoformat(raw))
-        except ValueError:
-            return _fail_scalar(f"Invalid calendar date {display}")
 
-    if isinstance(spec, DateTimeSpec):
-        if not _DATETIME_RE.fullmatch(raw):
-            return _fail_scalar(
-                f"Invalid ISO datetime {display}: expected YYYY-MM-DD[T ]HH:MM[:SS[.fff]][Z|±HH:MM]"
-            )
-        normalized = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
-        try:
+        if isinstance(spec, DateTimeSpec):
+            if not _DATETIME_RE.fullmatch(raw):
+                return _fail_scalar(
+                    f"Invalid ISO datetime {display}: "
+                    "expected YYYY-MM-DD[T ]HH:MM[:SS[.fff]][Z|±HH:MM]"
+                )
+            normalized = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
             return _ScalarValidationResult(ok=True, value=dt.datetime.fromisoformat(normalized))
-        except ValueError:
-            return _fail_scalar(f"Invalid calendar datetime {display}")
 
-    if isinstance(spec, PathSpec):
-        redacted_msg = f"Invalid or inaccessible path {display}"
-        if not raw or "\x00" in raw:
-            return _fail_scalar(
-                redacted_msg if redact_var is not None else f"Invalid path {display}"
-            )
-        try:
+        if isinstance(spec, PathSpec):
+            redacted_msg = f"Invalid or inaccessible path {display}"
+            if not raw or "\x00" in raw:
+                return _fail_scalar(
+                    redacted_msg if redact_var is not None else f"Invalid path {display}"
+                )
             p = Path(raw)
             if not p.is_absolute():
                 raw_target = config_root / p
@@ -344,27 +336,43 @@ def validate_scalar_text(
                 if redact_var is not None:
                     return _fail_scalar(redacted_msg)
                 return _fail_scalar(f"Path does not exist: {str(p)!r}")
-        except (OSError, ValueError, RuntimeError):
-            return _fail_scalar(
-                redacted_msg if redact_var is not None else f"Invalid path {display}"
-            )
-        return _ScalarValidationResult(ok=True, value=p)
+            return _ScalarValidationResult(ok=True, value=p)
 
-    assert isinstance(spec, UrlSpec)
-    if not raw or "\\" in raw or _WHITESPACE_RE.search(raw) or _has_control_or_format_char(raw):
-        return _fail_scalar(
-            f"Invalid URL {display}: must not be empty or contain whitespace, "
-            "backslashes, control, or zero-width characters"
-        )
-    try:
+        assert isinstance(spec, UrlSpec)
+        if not raw or "\\" in raw or _WHITESPACE_RE.search(raw) or has_control_or_format_char(raw):
+            return _fail_scalar(
+                f"Invalid URL {display}: must not be empty or contain whitespace, "
+                "backslashes, control, or zero-width characters"
+            )
         parsed = urlsplit(raw)
         hostname = parsed.hostname
         _ = parsed.port
-    except ValueError:
-        return _fail_scalar(f"Invalid URL {display}")
-    if parsed.scheme not in ("http", "https") or not parsed.netloc or not hostname:
-        return _fail_scalar(f"Invalid URL {display}: requires http/https scheme and non-empty host")
-    return _ScalarValidationResult(ok=True, value=raw)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc or not hostname:
+            return _fail_scalar(
+                f"Invalid URL {display}: requires http/https scheme and non-empty host"
+            )
+        return _ScalarValidationResult(ok=True, value=raw)
+    except (ValueError, OverflowError, OSError, RuntimeError) as exc:
+        shown_err = f"<${redact_var}>" if redact_var is not None else repr(raw)
+        if isinstance(spec, IntSpec) and isinstance(exc, ValueError):
+            return _fail_scalar(f"Integer {shown_err} is out of convertible range")
+        if isinstance(spec, FloatSpec) and isinstance(exc, (ValueError, OverflowError)):
+            return _fail_scalar(f"Expected finite number, got {shown_err}")
+        if isinstance(spec, DateSpec) and isinstance(exc, ValueError):
+            return _fail_scalar(f"Invalid calendar date {shown_err}")
+        if isinstance(spec, DateTimeSpec) and isinstance(exc, ValueError):
+            return _fail_scalar(f"Invalid calendar datetime {shown_err}")
+        if isinstance(spec, PathSpec):
+            if redact_var is not None:
+                return _fail_scalar(f"Invalid or inaccessible path {shown_err}")
+            return _fail_scalar(f"Invalid path {shown_err}")
+        if isinstance(spec, UrlSpec) and isinstance(exc, ValueError):
+            return _fail_scalar(f"Invalid URL {shown_err}")
+        raise
+    finally:
+        if redact_var is not None:
+            raw = ""
+            val_i = val_f = normalized = p = raw_target = parsed = hostname = None
 
 
 def validate_env_default(
@@ -460,9 +468,7 @@ def _try_resolve_env_scalar(
         )
         return True, res, fp if res.ok else None
     finally:
-        dotenv_map = None
-        raw_val = None
-        res = None
+        dotenv_map = raw_val = res = None
 
 
 def resolve_env_with_fingerprint(
@@ -476,7 +482,7 @@ def resolve_env_with_fingerprint(
 ) -> tuple[object, tuple[object, ...] | None]:
     """Resolve and validate an !env variable, returning (value, secret-free fingerprint)."""
     base_ctx = ctx if ctx is not None else NodeContext(None, None, None, None, None)
-
+    res: _ScalarValidationResult | None = None
     try:
         found, res, fingerprint = _try_resolve_env_scalar(
             var_name,
@@ -485,45 +491,46 @@ def resolve_env_with_fingerprint(
             dotenv_setting,
             dotenv_map,
         )
-    finally:
         dotenv_map = None
-    if found:
-        assert res is not None
-        if res.ok:
-            return res.value, fingerprint
-        code = res.code
-        message = res.message
-        res = None
-        fingerprint = None
-        raise_yamtype_error(base_ctx.diag(code, message, value=f"<${var_name}>"))
+        if found:
+            assert res is not None
+            if res.ok:
+                return res.value, fingerprint
+            code = res.code
+            message = res.message
+            res = None
+            fingerprint = None
+            raise_yamtype_error(base_ctx.diag(code, message, value=f"<${var_name}>"))
 
-    if spec.has_default:
-        assert spec.default is not None
-        default_res = validate_scalar_text(
-            spec.default,
-            spec.inner,
-            config_root,
-            is_plain_yaml=None,
-            redact_var=None,
-        )
-        if default_res.ok:
-            return default_res.value, fingerprint
+        if spec.has_default:
+            assert spec.default is not None
+            default_res = validate_scalar_text(
+                spec.default,
+                spec.inner,
+                config_root,
+                is_plain_yaml=None,
+                redact_var=None,
+            )
+            if default_res.ok:
+                return default_res.value, fingerprint
+            fingerprint = None
+            raise_yamtype_error(
+                base_ctx.diag(default_res.code, default_res.message, value=spec.default)
+            )
+
+        if spec.nullable:
+            return None, fingerprint
+
         fingerprint = None
         raise_yamtype_error(
-            base_ctx.diag(default_res.code, default_res.message, value=spec.default)
+            base_ctx.diag(
+                "E005",
+                f"Missing required environment variable '<${var_name}>'",
+                value=f"<${var_name}>",
+            )
         )
-
-    if spec.nullable:
-        return None, fingerprint
-
-    fingerprint = None
-    raise_yamtype_error(
-        base_ctx.diag(
-            "E005",
-            f"Missing required environment variable '<${var_name}>'",
-            value=f"<${var_name}>",
-        )
-    )
+    finally:
+        dotenv_map = res = None
 
 
 def resolve_env_value(
@@ -536,6 +543,7 @@ def resolve_env_value(
     dotenv_map: Mapping[str, str] | None = None,
 ) -> object:
     """Resolve and validate an !env variable with zero-leak secret guarantees."""
+    val: object = None
     try:
         val, _ = resolve_env_with_fingerprint(
             var_name,
@@ -547,7 +555,7 @@ def resolve_env_value(
         )
         return val
     finally:
-        dotenv_map = None
+        dotenv_map = val = None
 
 
 def validate_yaml_node(
@@ -561,6 +569,7 @@ def validate_yaml_node(
     diagnostics: list[Diagnostic],
     mapping_factory: Callable[[dict[object, object]], object] = dict,
     check_self_tag: bool = False,
+    redact_var: str | None = None,
 ) -> object:
     """Validate a ruamel.yaml Node against a TagSpec, appending diagnostics on failure."""
     if getattr(node, "_yamtype_alias", False):
@@ -623,24 +632,31 @@ def validate_yaml_node(
             diagnostics=diagnostics,
             mapping_factory=mapping_factory,
             check_self_tag=False,
+            redact_var=redact_var,
         )
 
     # Strict null check for any ScalarNode
     if isinstance(node, ScalarNode):
-        raw_val = scalar_value(node)
         style = node_style(node)
-        if style is None and raw_val == "":
-            _fail(
-                "Empty/blank scalar value is not allowed; "
-                "use explicit 'null' or '~' for nullable tags, or '\"\"' for empty string",
-                value="",
-            )
-            return None
-        if style is None and raw_val in ("null", "~"):
-            if spec.nullable:
-                return None
-            _fail("Null value is not allowed for non-nullable tag", value=raw_val)
-            return None
+        if style is None:
+            plain_val: str | None = None
+            try:
+                plain_val = scalar_value(node)
+                if plain_val == "":
+                    _fail(
+                        "Empty/blank scalar value is not allowed; "
+                        "use explicit 'null' or '~' for nullable tags, or '\"\"' for empty string",
+                        value="",
+                    )
+                    return None
+                if plain_val in ("null", "~"):
+                    if spec.nullable:
+                        return None
+                    _fail("Null value is not allowed for non-nullable tag", value=plain_val)
+                    return None
+            finally:
+                if redact_var is not None:
+                    plain_val = None
 
     if isinstance(spec, ListSpec):
         if not isinstance(node, SequenceNode):
@@ -775,16 +791,22 @@ def validate_yaml_node(
         _fail(f"Expected YAML scalar value for {ctx.raw_tag or type(spec).__name__}")
         return None
 
-    raw_val = scalar_value(node)
+    raw_val: str | None = None
     style = node_style(node)
-    res = validate_scalar_text(
-        raw_val,
-        spec,
-        config_root,
-        is_plain_yaml=(style is None),
-        redact_var=None,
-    )
-    if not res.ok:
-        _fail(res.message, code=res.code, value=raw_val)
-        return None
-    return res.value
+    try:
+        raw_val = scalar_value(node)
+        res = validate_scalar_text(
+            raw_val,
+            spec,
+            config_root,
+            is_plain_yaml=(style is None),
+            redact_var=redact_var,
+        )
+        if not res.ok:
+            shown = raw_val if redact_var is None else f"<${redact_var}>"
+            _fail(res.message, code=res.code, value=shown)
+            return None
+        return res.value
+    finally:
+        if redact_var is not None:
+            raw_val = None

@@ -153,28 +153,33 @@ class _EnvCell:
         object.__setattr__(self, "_cache", None)
 
     def resolve(self) -> object:
-        gen = _cache_gen
-        hit = _try_env_cache_hit(self, gen)
-        if hit is not _CACHE_MISS:
-            return hit
-        with _env_lock:
+        hit: object = _CACHE_MISS
+        val: object = None
+        try:
             gen = _cache_gen
             hit = _try_env_cache_hit(self, gen)
             if hit is not _CACHE_MISS:
                 return hit
-            object.__setattr__(self, "_cache", None)
-            from ._validator import resolve_env_with_fingerprint
+            with _env_lock:
+                gen = _cache_gen
+                hit = _try_env_cache_hit(self, gen)
+                if hit is not _CACHE_MISS:
+                    return hit
+                object.__setattr__(self, "_cache", None)
+                from ._validator import resolve_env_with_fingerprint
 
-            val, fp = resolve_env_with_fingerprint(
-                object.__getattribute__(self, "_var_name"),
-                object.__getattribute__(self, "_spec"),
-                Path(object.__getattribute__(self, "_config_root")),
-                object.__getattribute__(self, "_dotenv_setting"),
-                ctx=object.__getattribute__(self, "_ctx"),
-            )
-            if fp is not None:
-                object.__setattr__(self, "_cache", (gen, fp, val))
-            return val
+                val, fp = resolve_env_with_fingerprint(
+                    object.__getattribute__(self, "_var_name"),
+                    object.__getattribute__(self, "_spec"),
+                    Path(object.__getattribute__(self, "_config_root")),
+                    object.__getattribute__(self, "_dotenv_setting"),
+                    ctx=object.__getattribute__(self, "_ctx"),
+                )
+                if fp is not None:
+                    object.__setattr__(self, "_cache", (gen, fp, val))
+                return val
+        finally:
+            hit = val = None
 
     def identity_tuple(self) -> tuple[str, EnvSpec, str, bool | str]:
         return (
@@ -322,7 +327,10 @@ class _FrozenNode:
 
     def __repr__(self) -> str:
         data: dict[str, object] = object.__getattribute__(self, "_data")
-        inner = ", ".join(f"{k}={v!r}" for k, v in data.items())
+        env_vars: dict[str, str] = object.__getattribute__(self, "_env_vars")
+        inner = ", ".join(
+            f"{k}=<${env_vars[k]}>" if k in env_vars else f"{k}={v!r}" for k, v in data.items()
+        )
         path: str = object.__getattribute__(self, "_path")
         return f"{path.rpartition('.')[2] or 'config'}({inner})"
 

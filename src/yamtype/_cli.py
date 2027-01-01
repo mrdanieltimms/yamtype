@@ -113,6 +113,8 @@ def _print_diagnostics(
     as_json: bool,
     warnings: Sequence[Diagnostic] = (),
     include_warnings_key: bool = False,
+    missing_dotenv: str | None = None,
+    include_missing_dotenv_key: bool = False,
 ) -> None:
     if as_json:
         payload: dict[str, object] = {
@@ -121,12 +123,20 @@ def _print_diagnostics(
         }
         if include_warnings_key or warnings:
             payload["warnings"] = [w.to_dict() for w in warnings]
+        if include_missing_dotenv_key or missing_dotenv is not None:
+            payload["missing_dotenv"] = missing_dotenv
         print(json.dumps(payload, indent=2))
     else:
         for diag in diagnostics:
             _safe_print(diag.format_human(), file=sys.stderr)
         for warn in warnings:
             _safe_print(warn.format_human(), file=sys.stderr)
+        if missing_dotenv is not None:
+            _safe_print(
+                f"Note: configured dotenv file {missing_dotenv!r} not found "
+                "(ignored; set YAMTYPE_DOTENV=0 to silence)",
+                file=sys.stderr,
+            )
 
 
 def _cmd_check(*, strict_env: bool, as_json: bool) -> int:
@@ -136,7 +146,12 @@ def _cmd_check(*, strict_env: bool, as_json: bool) -> int:
         _safe_print(f"error: {exc}", file=sys.stderr)
         return 2
     except YamtypeError as exc:
-        _print_diagnostics(exc.diagnostics, as_json=as_json, include_warnings_key=True)
+        _print_diagnostics(
+            exc.diagnostics,
+            as_json=as_json,
+            include_warnings_key=True,
+            include_missing_dotenv_key=True,
+        )
         return 1
 
     if result.diagnostics:
@@ -145,17 +160,20 @@ def _cmd_check(*, strict_env: bool, as_json: bool) -> int:
             as_json=as_json,
             warnings=result.warnings,
             include_warnings_key=True,
+            missing_dotenv=result.missing_dotenv,
+            include_missing_dotenv_key=True,
         )
         return 1
 
     if as_json:
-        payload = {
+        payload: dict[str, object] = {
             "ok": True,
             "files": [str(p) for p in result.config_files],
             "overlays": [str(p) for p in result.overlay_files],
             "diagnostics": [],
             "warnings": [w.to_dict() for w in result.warnings],
             "skipped_subprojects": list(result.skipped_subprojects),
+            "missing_dotenv": result.missing_dotenv,
         }
         print(json.dumps(payload, indent=2))
     else:
@@ -189,6 +207,11 @@ def _cmd_check(*, strict_env: bool, as_json: bool) -> int:
             _safe_print(
                 f"Note: skipped sub-project(s) with own pyproject.toml/.yamtype: "
                 f"{shown}{extra} (add to 'include' to scan)"
+            )
+        if result.missing_dotenv is not None:
+            _safe_print(
+                f"Note: configured dotenv file {result.missing_dotenv!r} not found "
+                "(ignored; set YAMTYPE_DOTENV=0 to silence)"
             )
     return 0
 

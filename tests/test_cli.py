@@ -338,7 +338,7 @@ def test_cli_tree_multifile_env_masking_overlays_and_json_types(tmp_path: Path) 
         "  warehouse_url: !url https://analytics.internal.example.com/v1/warehouse\n"
         "  api_key: !env(str) PRICING_API_KEY\n"
         "  max_workers: !env(int(1;64);default=4) MAX_WORKERS\n"
-        "  empty_def: !env(str;default=) EMPTY_DEF_VAR\n"
+        "  empty_def: !env(str(min=0);default=) EMPTY_DEF_VAR\n"
         "  debug_tag: !env(str)? DEBUG_TAG\n",
         encoding="utf-8",
     )
@@ -1101,3 +1101,149 @@ def test_cli_check_reports_skipped_monorepo_subprojects(tmp_path: Path) -> None:
     assert "Note: skipped sub-project(s)" not in res_inc.stdout
     res_inc_json = _run_cli(["check", "--json"], cwd=mono, env=env)
     assert json.loads(res_inc_json.stdout)["skipped_subprojects"] == []
+
+
+def test_cli_check_missing_dotenv_note_and_zero_runtime_warnings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import warnings
+
+    import yamtype as yp
+
+    proj = tmp_path / "dotenv_note"
+    proj.mkdir()
+    (proj / "config.yaml").write_text(
+        "!yamtype\nsecrets:\n  api_key: !env(str) NOTE_API_KEY\n",
+        encoding="utf-8",
+    )
+    (proj / "pyproject.toml").write_text(
+        '[tool.yamtype]\ndotenv = ".env.lcoal"\n',
+        encoding="utf-8",
+    )
+
+    env = dict(os.environ, YAMTYPE_ROOT=str(proj))
+    env.pop("YAMTYPE_ENV", None)
+    env.pop("YAMTYPE_DOTENV", None)
+    env.pop("NOTE_API_KEY", None)
+
+    # 1. `yamtype check` succeeds with exit 0 and emits a CLI-only Note (NOT a W001 warning)
+    res_ok = _run_cli(["check"], cwd=proj, env=env)
+    assert res_ok.returncode == 0
+    assert "OK: config.yaml valid" in res_ok.stdout
+    assert "Note: configured dotenv file '.env.lcoal' not found" in res_ok.stdout
+    assert res_ok.stderr == ""
+
+    res_json = _run_cli(["check", "--json"], cwd=proj, env=env)
+    assert res_json.returncode == 0
+    payload = json.loads(res_json.stdout)
+    assert payload["ok"] is True
+    assert payload["warnings"] == []
+    assert payload["missing_dotenv"] == ".env.lcoal"
+
+    # 2. `yamtype check --strict-env` failure also surfaces the Note on stderr and in JSON
+    res_strict = _run_cli(["check", "--strict-env"], cwd=proj, env=env)
+    assert res_strict.returncode == 1
+    assert "[E005]" in res_strict.stderr
+    assert "Note: configured dotenv file '.env.lcoal' not found" in res_strict.stderr
+
+    res_strict_json = _run_cli(["check", "--strict-env", "--json"], cwd=proj, env=env)
+    assert res_strict_json.returncode == 1
+    strict_payload = json.loads(res_strict_json.stdout)
+    assert strict_payload["ok"] is False
+    assert [d["code"] for d in strict_payload["diagnostics"]] == ["E005"]
+    assert strict_payload["missing_dotenv"] == ".env.lcoal"
+
+    # 3. YAMTYPE_DOTENV=0 silences the Note completely (and keeps missing_dotenv: null on failures)
+    env_off = dict(env, YAMTYPE_DOTENV="0")
+    res_off = _run_cli(["check"], cwd=proj, env=env_off)
+    assert res_off.returncode == 0
+    assert "Note:" not in res_off.stdout
+    assert res_off.stderr == ""
+    assert (
+        json.loads(_run_cli(["check", "--json"], cwd=proj, env=env_off).stdout)["missing_dotenv"]
+        is None
+    )
+    res_off_fail = _run_cli(["check", "--strict-env", "--json"], cwd=proj, env=env_off)
+    assert res_off_fail.returncode == 1
+    off_fail_payload = json.loads(res_off_fail.stdout)
+    assert off_fail_payload["ok"] is False
+    assert "missing_dotenv" in off_fail_payload
+    assert off_fail_payload["missing_dotenv"] is None
+
+    # 4. Python yp.check() emits ZERO UserWarnings (safe under pytest -W error / prod logs)
+    monkeypatch.setenv("YAMTYPE_ROOT", str(proj))
+    monkeypatch.delenv("YAMTYPE_ENV", raising=False)
+    monkeypatch.delenv("YAMTYPE_DOTENV", raising=False)
+    monkeypatch.setenv("NOTE_API_KEY", "prod-env-secret")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        yp.check(strict_env=False)
+        yp.check(strict_env=True)
+
+    # 5. Once the file exists, Note disappears
+    (proj / ".env.lcoal").write_text("NOTE_API_KEY=local-secret\n", encoding="utf-8")
+    res_present = _run_cli(["check"], cwd=proj, env=env)
+    assert res_present.returncode == 0
+    assert "Note:" not in res_present.stdout
+    assert (
+        json.loads(_run_cli(["check", "--json"], cwd=proj, env=env).stdout)["missing_dotenv"]
+        is None
+    )
+
+    # 6. dotenv = false (default) produces no Note; YAMTYPE_DOTENV=1 with missing .env notes '.env'
+    (proj / "pyproject.toml").write_text("[tool.yamtype]\ndotenv = false\n", encoding="utf-8")
+    res_default = _run_cli(["check"], cwd=proj, env=env)
+    assert res_default.returncode == 0
+    assert "Note:" not in res_default.stdout
+    assert (
+        json.loads(_run_cli(["check", "--json"], cwd=proj, env=env).stdout)["missing_dotenv"]
+        is None
+    )
+
+    env_on = dict(env, YAMTYPE_DOTENV="1")
+    res_on = _run_cli(["check"], cwd=proj, env=env_on)
+    assert res_on.returncode == 0
+    assert "Note: configured dotenv file '.env' not found" in res_on.stdout
+    assert (
+        json.loads(_run_cli(["check", "--json"], cwd=proj, env=env_on).stdout)["missing_dotenv"]
+        == ".env"
+    )
+
+    # 7. Escaped control chars in configured dotenv path cannot inject raw ANSI sequences
+    (proj / ".yamtype").write_text('dotenv = ".env.\\u001b[31mevil"\n', encoding="utf-8")
+    res_ansi = _run_cli(["check"], cwd=proj, env=env)
+    assert res_ansi.returncode == 0
+    assert "\x1b" not in res_ansi.stdout
+    assert "\\x1b[31mevil" in res_ansi.stdout
+
+    # 8. Nested relative dotenv path reports relative path; broken internal symlink is NOT
+    # misreported as "not found" and still fails E006 under --strict-env
+    (proj / ".yamtype").write_text('dotenv = "sub/dir/.env.lcoal"\n', encoding="utf-8")
+    res_nested = _run_cli(["check", "--json"], cwd=proj, env=env)
+    assert res_nested.returncode == 0
+    assert json.loads(res_nested.stdout)["missing_dotenv"] == "sub/dir/.env.lcoal"
+
+    broken_link = proj / ".env.broken"
+    broken_link.symlink_to(proj / "nonexistent_target")
+    (proj / ".yamtype").write_text('dotenv = ".env.broken"\n', encoding="utf-8")
+    res_broken = _run_cli(["check", "--json"], cwd=proj, env=env)
+    assert res_broken.returncode == 0
+    assert json.loads(res_broken.stdout)["missing_dotenv"] is None
+    res_broken_strict = _run_cli(["check", "--strict-env", "--json"], cwd=proj, env=env)
+    assert res_broken_strict.returncode == 1
+    broken_payload = json.loads(res_broken_strict.stdout)
+    assert [d["code"] for d in broken_payload["diagnostics"]] == ["E006"]
+    assert "missing_dotenv" in broken_payload
+    assert broken_payload["missing_dotenv"] is None
+
+    # 9. Settings parse YamtypeError includes missing_dotenv: null on check --json,
+    # whereas `yamtype tree --json` error payload omits check-only keys
+    (proj / ".yamtype").write_text("dotenv = [broken\n", encoding="utf-8")
+    res_bad_toml = _run_cli(["check", "--json"], cwd=proj, env=env)
+    assert res_bad_toml.returncode == 1
+    bad_toml_payload = json.loads(res_bad_toml.stdout)
+    assert bad_toml_payload["ok"] is False
+    assert bad_toml_payload["missing_dotenv"] is None
+    res_tree_err = _run_cli(["tree", "--json"], cwd=proj, env=env)
+    assert res_tree_err.returncode == 1
+    assert "missing_dotenv" not in json.loads(res_tree_err.stdout)
