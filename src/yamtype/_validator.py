@@ -13,6 +13,8 @@ from ruamel.yaml.nodes import MappingNode, Node, ScalarNode, SequenceNode
 
 from ._env import lookup_env_raw
 from ._grammar import (
+    FLOAT_RE,
+    INT_RE,
     BoolSpec,
     DateSpec,
     DateTimeSpec,
@@ -28,11 +30,9 @@ from ._grammar import (
     StrSpec,
     TagSpec,
     UrlSpec,
-    YamtypeError,
+    raise_yamtype_error,
 )
 
-_INT_RE = re.compile(r"^[+-]?[0-9]+$")
-_FLOAT_RE = re.compile(r"^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$")
 _DATE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
 _DATETIME_RE = re.compile(
     r"^[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}"
@@ -49,6 +49,65 @@ class NodeContext(NamedTuple):
     col: int | None
     key: str | None
     raw_tag: str | None
+
+    def diag(
+        self,
+        code: str,
+        message: str,
+        *,
+        value: str | None = None,
+    ) -> Diagnostic:
+        return Diagnostic(
+            code=code,
+            message=message,
+            file=self.file,
+            line=self.line,
+            col=self.col,
+            key=self.key,
+            tag=self.raw_tag,
+            value=value,
+        )
+
+
+def overlay_tag_diagnostic(
+    tag: str,
+    *,
+    file: str | None,
+    line: int | None,
+    col: int | None,
+    key: str | None = None,
+) -> Diagnostic:
+    """Construct the standard E008 diagnostic for explicit tags inside overlay files."""
+    return Diagnostic(
+        code="E008",
+        message=f"Tags are not allowed in overlay files: found {tag!r}",
+        file=file,
+        line=line,
+        col=col,
+        key=key,
+        tag=tag,
+    )
+
+
+def merge_key_diagnostic(
+    *,
+    file: str | None,
+    line: int | None,
+    col: int | None,
+    key: str | None = None,
+    tag: str | None = None,
+) -> Diagnostic:
+    """Construct the standard E011 diagnostic for unsupported YAML '<<' merge keys."""
+    return Diagnostic(
+        code="E011",
+        message="YAML merge key '<<' is not supported",
+        file=file,
+        line=line,
+        col=col,
+        key=key,
+        tag=tag,
+        value="<<",
+    )
 
 
 class _ScalarValidationResult(NamedTuple):
@@ -96,63 +155,64 @@ def _with_nullable(spec: ScalarSpec, nullable: bool) -> ScalarSpec:
     return spec._replace(nullable=nullable)
 
 
+def _has_control_or_format_char(text: str) -> bool:
+    return any(
+        ord(ch) < 0x20 or ord(ch) == 0x7F or unicodedata.category(ch) in ("Cc", "Cf") for ch in text
+    )
+
+
+def _check_numeric_bounds(
+    val: int | float,
+    spec: IntSpec | FloatSpec,
+    type_label: str,
+    shown: str,
+) -> _ScalarValidationResult | None:
+    if spec.ge is not None and val < spec.ge:
+        return _fail_scalar(f"{type_label} {shown} must be >= {spec.ge}")
+    if spec.gt is not None and val <= spec.gt:
+        return _fail_scalar(f"{type_label} {shown} must be > {spec.gt}")
+    if spec.le is not None and val > spec.le:
+        return _fail_scalar(f"{type_label} {shown} must be <= {spec.le}")
+    if spec.lt is not None and val >= spec.lt:
+        return _fail_scalar(f"{type_label} {shown} must be < {spec.lt}")
+    return None
+
+
 def validate_env_var_name(
     node: Node,
     ctx: NodeContext,
 ) -> tuple[str | None, Diagnostic | None]:
     """Validate that a YAML node for !env is a valid environment variable name."""
     line, col = node_pos(node)
+    pos_ctx = ctx._replace(line=line, col=col)
     if not isinstance(node, ScalarNode):
-        return None, Diagnostic(
-            code="E002",
-            message="Expected scalar environment variable name for '!env'",
-            file=ctx.file,
-            line=line,
-            col=col,
-            key=ctx.key,
-            tag=ctx.raw_tag,
+        return None, pos_ctx.diag(
+            "E002",
+            "Expected scalar environment variable name for '!env'",
         )
     raw_val = scalar_value(node)
     style = node_style(node)
     if style is None and raw_val == "":
-        return None, Diagnostic(
-            code="E002",
-            message="Empty scalar is not allowed for '!env'; specify an environment variable name",
-            file=ctx.file,
-            line=line,
-            col=col,
-            key=ctx.key,
-            tag=ctx.raw_tag,
+        return None, pos_ctx.diag(
+            "E002",
+            "Empty scalar is not allowed for '!env'; specify an environment variable name",
             value="",
         )
     if style is None and raw_val in ("null", "~"):
-        return None, Diagnostic(
-            code="E002",
-            message="Null is not a valid environment variable name for '!env'",
-            file=ctx.file,
-            line=line,
-            col=col,
-            key=ctx.key,
-            tag=ctx.raw_tag,
+        return None, pos_ctx.diag(
+            "E002",
+            "Null is not a valid environment variable name for '!env'",
             value=raw_val,
         )
     if (
         not raw_val
         or "=" in raw_val
         or _WHITESPACE_RE.search(raw_val)
-        or any(
-            ord(ch) < 0x20 or ord(ch) == 0x7F or unicodedata.category(ch) in ("Cc", "Cf")
-            for ch in raw_val
-        )
+        or _has_control_or_format_char(raw_val)
     ):
-        return None, Diagnostic(
-            code="E002",
-            message=f"Invalid environment variable name {raw_val!r}",
-            file=ctx.file,
-            line=line,
-            col=col,
-            key=ctx.key,
-            tag=ctx.raw_tag,
+        return None, pos_ctx.diag(
+            "E002",
+            f"Invalid environment variable name {raw_val!r}",
             value=raw_val,
         )
     return raw_val, None
@@ -200,30 +260,22 @@ def validate_scalar_text(
     if isinstance(spec, IntSpec):
         if is_plain_yaml is False:
             return _fail_scalar(f"Expected unquoted base-10 integer, got quoted {display}")
-        if not _INT_RE.fullmatch(raw):
+        if not INT_RE.fullmatch(raw):
             return _fail_scalar(f"Expected base-10 integer, got {display}")
         try:
             val_i = int(raw)
         except ValueError:
             return _fail_scalar(f"Integer {display} is out of convertible range")
-        if spec.ge is not None and val_i < spec.ge:
-            shown = display if redact_var is not None else str(val_i)
-            return _fail_scalar(f"Integer {shown} must be >= {spec.ge}")
-        if spec.gt is not None and val_i <= spec.gt:
-            shown = display if redact_var is not None else str(val_i)
-            return _fail_scalar(f"Integer {shown} must be > {spec.gt}")
-        if spec.le is not None and val_i > spec.le:
-            shown = display if redact_var is not None else str(val_i)
-            return _fail_scalar(f"Integer {shown} must be <= {spec.le}")
-        if spec.lt is not None and val_i >= spec.lt:
-            shown = display if redact_var is not None else str(val_i)
-            return _fail_scalar(f"Integer {shown} must be < {spec.lt}")
+        shown = display if redact_var is not None else str(val_i)
+        bound_err = _check_numeric_bounds(val_i, spec, "Integer", shown)
+        if bound_err is not None:
+            return bound_err
         return _ScalarValidationResult(ok=True, value=val_i)
 
     if isinstance(spec, FloatSpec):
         if is_plain_yaml is False:
             return _fail_scalar(f"Expected unquoted number, got quoted {display}")
-        if not _FLOAT_RE.fullmatch(raw):
+        if not FLOAT_RE.fullmatch(raw):
             return _fail_scalar(f"Expected finite number, got {display}")
         try:
             val_f = float(raw)
@@ -231,18 +283,10 @@ def validate_scalar_text(
             return _fail_scalar(f"Expected finite number, got {display}")
         if not math.isfinite(val_f):
             return _fail_scalar(f"Expected finite number, got {display}")
-        if spec.ge is not None and val_f < spec.ge:
-            shown = display if redact_var is not None else str(val_f)
-            return _fail_scalar(f"Float {shown} must be >= {spec.ge}")
-        if spec.gt is not None and val_f <= spec.gt:
-            shown = display if redact_var is not None else str(val_f)
-            return _fail_scalar(f"Float {shown} must be > {spec.gt}")
-        if spec.le is not None and val_f > spec.le:
-            shown = display if redact_var is not None else str(val_f)
-            return _fail_scalar(f"Float {shown} must be <= {spec.le}")
-        if spec.lt is not None and val_f >= spec.lt:
-            shown = display if redact_var is not None else str(val_f)
-            return _fail_scalar(f"Float {shown} must be < {spec.lt}")
+        shown = display if redact_var is not None else str(val_f)
+        bound_err = _check_numeric_bounds(val_f, spec, "Float", shown)
+        if bound_err is not None:
+            return bound_err
         return _ScalarValidationResult(ok=True, value=val_f)
 
     if isinstance(spec, BoolSpec):
@@ -302,15 +346,7 @@ def validate_scalar_text(
         return _ScalarValidationResult(ok=True, value=p)
 
     assert isinstance(spec, UrlSpec)
-    if (
-        not raw
-        or "\\" in raw
-        or _WHITESPACE_RE.search(raw)
-        or any(
-            ord(ch) < 0x20 or ord(ch) == 0x7F or unicodedata.category(ch) in ("Cc", "Cf")
-            for ch in raw
-        )
-    ):
+    if not raw or "\\" in raw or _WHITESPACE_RE.search(raw) or _has_control_or_format_char(raw):
         return _fail_scalar(
             f"Invalid URL {display}: must not be empty or contain whitespace, "
             "backslashes, control, or zero-width characters"
@@ -342,14 +378,9 @@ def validate_env_default(
     )
     res = validate_scalar_text(spec.default, inner_for_static, config_root, is_plain_yaml=None)
     if not res.ok:
-        return Diagnostic(
-            code=res.code,
-            message=f"Invalid default value for '!env': {res.message}",
-            file=ctx.file,
-            line=ctx.line,
-            col=ctx.col,
-            key=ctx.key,
-            tag=ctx.raw_tag,
+        return ctx.diag(
+            res.code,
+            f"Invalid default value for '!env': {res.message}",
             value=spec.default,
         )
     return None
@@ -392,11 +423,7 @@ def resolve_env_value(
     dotenv_map: Mapping[str, str] | None = None,
 ) -> object:
     """Resolve and validate an !env variable with zero-leak secret guarantees."""
-    file = ctx.file if ctx is not None else None
-    line = ctx.line if ctx is not None else None
-    col = ctx.col if ctx is not None else None
-    key = ctx.key if ctx is not None else None
-    raw_tag = ctx.raw_tag if ctx is not None else None
+    base_ctx = ctx if ctx is not None else NodeContext(None, None, None, None, None)
 
     try:
         found, res = _try_resolve_env_scalar(
@@ -415,20 +442,7 @@ def resolve_env_value(
         code = res.code
         message = res.message
         res = None
-        err = YamtypeError(
-            Diagnostic(
-                code=code,
-                message=message,
-                file=file,
-                line=line,
-                col=col,
-                key=key,
-                tag=raw_tag,
-                value=f"<${var_name}>",
-            )
-        )
-        err.__context__ = None
-        raise err from None
+        raise_yamtype_error(base_ctx.diag(code, message, value=f"<${var_name}>"))
 
     if spec.has_default:
         assert spec.default is not None
@@ -441,38 +455,20 @@ def resolve_env_value(
         )
         if default_res.ok:
             return default_res.value
-        err = YamtypeError(
-            Diagnostic(
-                code=default_res.code,
-                message=default_res.message,
-                file=file,
-                line=line,
-                col=col,
-                key=key,
-                tag=raw_tag,
-                value=spec.default,
-            )
+        raise_yamtype_error(
+            base_ctx.diag(default_res.code, default_res.message, value=spec.default)
         )
-        err.__context__ = None
-        raise err from None
 
     if spec.nullable:
         return None
 
-    err = YamtypeError(
-        Diagnostic(
-            code="E005",
-            message=f"Missing required environment variable '<${var_name}>'",
-            file=file,
-            line=line,
-            col=col,
-            key=key,
-            tag=raw_tag,
+    raise_yamtype_error(
+        base_ctx.diag(
+            "E005",
+            f"Missing required environment variable '<${var_name}>'",
             value=f"<${var_name}>",
         )
     )
-    err.__context__ = None
-    raise err from None
 
 
 def validate_yaml_node(
@@ -492,25 +488,47 @@ def validate_yaml_node(
         return None
     line, col = node_pos(node)
 
-    if check_self_tag and id(node) in explicit_tags:
-        found_tag = explicit_tags[id(node)]
-        code = "E008" if in_overlay else "E003"
-        msg = (
-            f"Tags are not allowed in overlay files: found {found_tag!r}"
-            if in_overlay
-            else f"Unexpected explicit tag {found_tag!r} inside typed container"
-        )
+    def _fail(
+        message: str,
+        *,
+        code: str = "E002",
+        at_line: int | None = line,
+        at_col: int | None = col,
+        key: str | None = ctx.key,
+        tag: str | None = ctx.raw_tag,
+        value: str | None = None,
+    ) -> None:
         diagnostics.append(
             Diagnostic(
                 code=code,
-                message=msg,
+                message=message,
                 file=ctx.file,
-                line=line,
-                col=col,
-                key=ctx.key,
-                tag=found_tag,
+                line=at_line,
+                col=at_col,
+                key=key,
+                tag=tag,
+                value=value,
             )
         )
+
+    if check_self_tag and id(node) in explicit_tags:
+        found_tag = explicit_tags[id(node)]
+        if in_overlay:
+            diagnostics.append(
+                overlay_tag_diagnostic(
+                    found_tag,
+                    file=ctx.file,
+                    line=line,
+                    col=col,
+                    key=ctx.key,
+                )
+            )
+        else:
+            _fail(
+                f"Unexpected explicit tag {found_tag!r} inside typed container",
+                code="E003",
+                tag=found_tag,
+            )
         return None
 
     if isinstance(spec, EnvSpec):
@@ -533,78 +551,27 @@ def validate_yaml_node(
         raw_val = scalar_value(node)
         style = node_style(node)
         if style is None and raw_val == "":
-            diagnostics.append(
-                Diagnostic(
-                    code="E002",
-                    message=(
-                        "Empty/blank scalar value is not allowed; "
-                        "use explicit 'null' or '~' for nullable tags, or '\"\"' for empty string"
-                    ),
-                    file=ctx.file,
-                    line=line,
-                    col=col,
-                    key=ctx.key,
-                    tag=ctx.raw_tag,
-                    value="",
-                )
+            _fail(
+                "Empty/blank scalar value is not allowed; "
+                "use explicit 'null' or '~' for nullable tags, or '\"\"' for empty string",
+                value="",
             )
             return None
         if style is None and raw_val in ("null", "~"):
             if spec.nullable:
                 return None
-            diagnostics.append(
-                Diagnostic(
-                    code="E002",
-                    message="Null value is not allowed for non-nullable tag",
-                    file=ctx.file,
-                    line=line,
-                    col=col,
-                    key=ctx.key,
-                    tag=ctx.raw_tag,
-                    value=raw_val,
-                )
-            )
+            _fail("Null value is not allowed for non-nullable tag", value=raw_val)
             return None
 
     if isinstance(spec, ListSpec):
         if not isinstance(node, SequenceNode):
-            diagnostics.append(
-                Diagnostic(
-                    code="E002",
-                    message="Expected YAML sequence for '!list'",
-                    file=ctx.file,
-                    line=line,
-                    col=col,
-                    key=ctx.key,
-                    tag=ctx.raw_tag,
-                )
-            )
+            _fail("Expected YAML sequence for '!list'")
             return None
         items_nodes = sequence_items(node)
         if spec.min_len is not None and len(items_nodes) < spec.min_len:
-            diagnostics.append(
-                Diagnostic(
-                    code="E002",
-                    message=f"List has {len(items_nodes)} items, expected >= {spec.min_len}",
-                    file=ctx.file,
-                    line=line,
-                    col=col,
-                    key=ctx.key,
-                    tag=ctx.raw_tag,
-                )
-            )
+            _fail(f"List has {len(items_nodes)} items, expected >= {spec.min_len}")
         if spec.max_len is not None and len(items_nodes) > spec.max_len:
-            diagnostics.append(
-                Diagnostic(
-                    code="E002",
-                    message=f"List has {len(items_nodes)} items, expected <= {spec.max_len}",
-                    file=ctx.file,
-                    line=line,
-                    col=col,
-                    key=ctx.key,
-                    tag=ctx.raw_tag,
-                )
-            )
+            _fail(f"List has {len(items_nodes)} items, expected <= {spec.max_len}")
         out_items: list[object] = []
         for idx, item_node in enumerate(items_nodes):
             item_key = f"{ctx.key}[{idx}]" if ctx.key is not None else f"[{idx}]"
@@ -632,17 +599,7 @@ def validate_yaml_node(
 
     if isinstance(spec, DictSpec):
         if not isinstance(node, MappingNode):
-            diagnostics.append(
-                Diagnostic(
-                    code="E002",
-                    message="Expected YAML mapping for '!dict'",
-                    file=ctx.file,
-                    line=line,
-                    col=col,
-                    key=ctx.key,
-                    tag=ctx.raw_tag,
-                )
-            )
+            _fail("Expected YAML mapping for '!dict'")
             return None
         pairs = mapping_pairs(node)
         seen_coerced: set[object] = set()
@@ -660,15 +617,12 @@ def validate_yaml_node(
                 and scalar_value(k_node) == "<<"
             ):
                 diagnostics.append(
-                    Diagnostic(
-                        code="E011",
-                        message="YAML merge key '<<' is not supported",
+                    merge_key_diagnostic(
                         file=ctx.file,
                         line=k_line,
                         col=k_col,
                         key=ctx.key,
                         tag=ctx.raw_tag,
-                        value="<<",
                     )
                 )
                 skipped_entries = True
@@ -698,17 +652,13 @@ def validate_yaml_node(
                 continue
 
             if coerced_k in seen_coerced:
-                diagnostics.append(
-                    Diagnostic(
-                        code="E009",
-                        message=f"Duplicate key {coerced_k!r} in '!dict' mapping",
-                        file=ctx.file,
-                        line=k_line,
-                        col=k_col,
-                        key=f"{ctx.key}.{coerced_k}" if ctx.key else str(coerced_k),
-                        tag=ctx.raw_tag,
-                        value=str(coerced_k),
-                    )
+                _fail(
+                    f"Duplicate key {coerced_k!r} in '!dict' mapping",
+                    code="E009",
+                    at_line=k_line,
+                    at_col=k_col,
+                    key=f"{ctx.key}.{coerced_k}" if ctx.key else str(coerced_k),
+                    value=str(coerced_k),
                 )
                 skipped_entries = True
                 continue
@@ -736,44 +686,14 @@ def validate_yaml_node(
             out_dict[coerced_k] = coerced_v
 
         if spec.min_len is not None and not skipped_entries and len(out_dict) < spec.min_len:
-            diagnostics.append(
-                Diagnostic(
-                    code="E002",
-                    message=f"Dict has {len(out_dict)} entries, expected >= {spec.min_len}",
-                    file=ctx.file,
-                    line=line,
-                    col=col,
-                    key=ctx.key,
-                    tag=ctx.raw_tag,
-                )
-            )
+            _fail(f"Dict has {len(out_dict)} entries, expected >= {spec.min_len}")
         if spec.max_len is not None and len(out_dict) > spec.max_len:
-            diagnostics.append(
-                Diagnostic(
-                    code="E002",
-                    message=f"Dict has {len(out_dict)} entries, expected <= {spec.max_len}",
-                    file=ctx.file,
-                    line=line,
-                    col=col,
-                    key=ctx.key,
-                    tag=ctx.raw_tag,
-                )
-            )
+            _fail(f"Dict has {len(out_dict)} entries, expected <= {spec.max_len}")
         return mapping_factory(out_dict)
 
     # ScalarSpec
     if not isinstance(node, ScalarNode):
-        diagnostics.append(
-            Diagnostic(
-                code="E002",
-                message=f"Expected YAML scalar value for {ctx.raw_tag or type(spec).__name__}",
-                file=ctx.file,
-                line=line,
-                col=col,
-                key=ctx.key,
-                tag=ctx.raw_tag,
-            )
-        )
+        _fail(f"Expected YAML scalar value for {ctx.raw_tag or type(spec).__name__}")
         return None
 
     raw_val = scalar_value(node)
@@ -786,17 +706,6 @@ def validate_yaml_node(
         redact_var=None,
     )
     if not res.ok:
-        diagnostics.append(
-            Diagnostic(
-                code=res.code,
-                message=res.message,
-                file=ctx.file,
-                line=line,
-                col=col,
-                key=ctx.key,
-                tag=ctx.raw_tag,
-                value=raw_val,
-            )
-        )
+        _fail(res.message, code=res.code, value=raw_val)
         return None
     return res.value

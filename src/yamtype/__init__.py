@@ -7,7 +7,7 @@ __version__: str = "0.1.0"
 
 
 def check(*, strict_env: bool = True) -> None:
-    """Eagerly validate config.yaml, active overlay, and (optionally) all !env values."""
+    """Eagerly validate discovered !yamtype files, active overlays, and !env values."""
     _check(strict_env=strict_env)
 
 

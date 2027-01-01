@@ -210,14 +210,25 @@ def _assign_section_names(
         ordered.append(section)
 
 
+def _format_docstring(doc: str | None, source: str | None) -> str | None:
+    if doc and source:
+        return f"{doc}\n\n{source}"
+    if doc:
+        return doc
+    if source:
+        return source
+    return None
+
+
 def _emit_section_class(
     section: SectionIR,
     class_names: dict[tuple[str, ...], str],
 ) -> str:
     cls_name = class_names[section.path]
     lines: list[str] = [f"class {cls_name}:"]
-    if section.doc:
-        lines.append(f"    {_escape_docstring(section.doc)}")
+    section_doc = _format_docstring(section.doc, section.source)
+    if section_doc:
+        lines.append(f"    {_escape_docstring(section_doc)}")
 
     field_types: list[tuple[str, str]] = []
     for entry in section.entries:
@@ -228,8 +239,9 @@ def _emit_section_class(
             t_str = _render_type(entry.spec)
         field_types.append((entry.name, t_str))
         lines.append(f"    {entry.name}: _final[{t_str}]")
-        if entry.doc:
-            lines.append(f"    {_escape_docstring(entry.doc)}")
+        entry_doc = _format_docstring(entry.doc, entry.source)
+        if entry_doc:
+            lines.append(f"    {_escape_docstring(entry_doc)}")
 
     raw_types = [t for _, t in field_types]
     unique_field_types = list(dict.fromkeys(raw_types))
@@ -279,8 +291,9 @@ def generate_stub(root: SectionIR) -> str:
         else:
             t_str = _render_type(entry.spec)
         top_lines.append(f"{entry.name}: _final[{t_str}]")
-        if entry.doc:
-            top_lines.append(_escape_docstring(entry.doc))
+        entry_doc = _format_docstring(entry.doc, entry.source)
+        if entry_doc:
+            top_lines.append(_escape_docstring(entry_doc))
     if top_lines:
         blocks.append("\n".join(top_lines))
 
@@ -362,8 +375,8 @@ def sync_stubs(
                 diagnostic=Diagnostic(
                     code="E007",
                     message=(
-                        f"Stub file {target} is out of date with {loaded.config_file}; "
-                        "run `yamtype sync` to regenerate it"
+                        f"Stub file {target} is out of date with project config under "
+                        f"{loaded.root_path}; run `yamtype sync` to regenerate it"
                     ),
                     file=str(target),
                 ),

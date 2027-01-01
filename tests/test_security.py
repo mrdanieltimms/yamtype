@@ -38,6 +38,12 @@ def _write(path: Path, text: str) -> Path:
     return path
 
 
+def _write_cfg(path: Path, text: str) -> Path:
+    body = text if text.lstrip().startswith("!yamtype") else f"!yamtype\n{text}"
+    path.write_text(body, encoding="utf-8")
+    return path
+
+
 def _symlink_or_skip(link: Path, target: Path | str, *, target_is_directory: bool = False) -> None:
     try:
         link.symlink_to(target, target_is_directory=target_is_directory)
@@ -113,7 +119,7 @@ def test_critical1_lazy_env_errors_have_zero_locals_and_context_leaks(
     secret: str,
 ) -> None:
     unrelated_secret = "UNRELATED_DOTENV_SECRET_CANARY_XYZ"
-    _write(tmp_path / "config.yaml", f"secrets:\n  target: {tag} TARGET_SECRET\n")
+    _write_cfg(tmp_path / "config.yaml", f"secrets:\n  target: {tag} TARGET_SECRET\n")
     _write(
         tmp_path / ".env",
         f"TARGET_SECRET={secret}\nOTHER_AWS_KEY={unrelated_secret}\n",
@@ -173,7 +179,7 @@ def test_critical1_end_to_end_subprocess_full_traceback_capture_locals(tmp_path:
     """Simulate APM/Sentry capturing full TracebackException(capture_locals=True) in prod."""
     secret = "PROD_SENTRY_CANARY_999999"
     unrelated = "PROD_OTHER_SECRET_CANARY_888888"
-    _write(tmp_path / "config.yaml", "secrets:\n  port: !env(int(1;65535)) APP_PORT\n")
+    _write_cfg(tmp_path / "config.yaml", "secrets:\n  port: !env(int(1;65535)) APP_PORT\n")
     _write(tmp_path / ".yamtype", "dotenv = true\n")
     _write(tmp_path / ".env", f"APP_PORT={secret}\nAWS_SECRET_ACCESS_KEY={unrelated}\n")
 
@@ -221,7 +227,7 @@ def test_critical1_sentry_mapping_traversal_and_unexpected_exception_clear_local
     """Even if an APM serializer iterates Mapping locals (like Sentry) or lookup fails, no leak."""
     secret = "SENTRY_MAP_SECRET_CANARY_101"
     unrelated = "SENTRY_MAP_OTHER_CANARY_202"
-    _write(tmp_path / "config.yaml", "secrets:\n  port: !env(int(1;10)) APP_PORT\n")
+    _write_cfg(tmp_path / "config.yaml", "secrets:\n  port: !env(int(1;10)) APP_PORT\n")
     _write(tmp_path / ".yamtype", "dotenv = true\n")
     _write(tmp_path / ".env", f"APP_PORT={secret}\nAWS_SECRET={unrelated}\n")
 
@@ -320,7 +326,7 @@ def test_critical2_pathspec_symlink_loop_returns_redacted_e002_and_redacted_env_
     _symlink_or_skip(loop_b, "secret_loop_a")
 
     # Static !path and !path(exists) on symlink loop produce E002 (never uncaught RuntimeError)
-    _write(
+    _write_cfg(
         tmp_path / "config.yaml",
         "p1: !path secret_loop_a\np2: !path(exists) secret_loop_a\n",
     )
@@ -329,7 +335,7 @@ def test_critical2_pathspec_symlink_loop_returns_redacted_e002_and_redacted_env_
 
     # Lazy !env(path) and !env(path(exists)) on symlink loop return redacted E002 with zero leaks
     unrelated = "OTHER_DOTENV_SECRET_LOOP_CANARY"
-    _write(
+    _write_cfg(
         tmp_path / "config.yaml",
         """
 p_rel: !env(path) LOOP_VAR
@@ -398,7 +404,7 @@ def test_critical3_dotenv_decode_and_syntax_errors_never_leak_raw_bytes_or_secre
     _assert_no_secret_in_exception(exc_decode.value, secret_before)
 
     # Also through lazy runtime attribute access (when opted in to .env)
-    _write(tmp_path / "config.yaml", "secrets:\n  tok: !env(str) SOME_TOKEN\n")
+    _write_cfg(tmp_path / "config.yaml", "secrets:\n  tok: !env(str) SOME_TOKEN\n")
     _write(tmp_path / ".yamtype", "dotenv = true\n")
     monkeypatch.setenv("YAMTYPE_ROOT", str(tmp_path))
     monkeypatch.delenv("YAMTYPE_ENV", raising=False)
@@ -438,32 +444,24 @@ def test_critical4_config_yaml_symlink_escape_rejected_without_exfiltration(
     outside_creds = tmp_path / "application_default_credentials.json"
     cred_canary = "GCLOUD_SECRET_REFRESH_TOKEN_CANARY_42"
     _write(outside_creds, json.dumps({"refresh_token": cred_canary}))
+    outside_yt = tmp_path / "outside_yamtype.yaml"
+    _write(outside_yt, f"!yamtype\nleaked: !str {cred_canary}\n")
+    outside_dir = tmp_path / "outside_dir"
+    outside_dir.mkdir()
+    _write(outside_dir / "escape.yaml", f"!yamtype(escaped)\nsecret: !str {cred_canary}\n")
 
     proj = tmp_path / "proj"
     proj.mkdir()
     _symlink_or_skip(proj / "config.yaml", outside_creds)
+    _symlink_or_skip(proj / "evil_yt.yaml", outside_yt)
+    _symlink_or_skip(proj / "linked_dir", outside_dir, target_is_directory=True)
 
-    # find_config_root, load_config_ir, check_project all fail closed with E006
-    with pytest.raises(YamtypeError) as exc_root:
-        find_config_root(str(proj))
-    assert exc_root.value.diagnostics[0].code == "E006"
-    assert cred_canary not in str(exc_root.value)
-
-    with pytest.raises(YamtypeError) as exc_load:
+    # Escaping file & directory symlinks are NEVER opened; loading fails closed with zero leak
+    with pytest.raises(FileNotFoundError) as exc_load:
         load_config_ir(root_env=str(proj), env_name=None)
-    assert exc_load.value.diagnostics[0].code == "E006"
     assert cred_canary not in str(exc_load.value)
 
-    # Upward walk from nested subdir also rejects escaping config.yaml with E006
-    sub = proj / "sub"
-    sub.mkdir()
-    monkeypatch.delenv("YAMTYPE_ROOT", raising=False)
-    monkeypatch.chdir(sub)
-    with pytest.raises(YamtypeError) as exc_walk:
-        find_config_root()
-    assert exc_walk.value.diagnostics[0].code == "E006"
-
-    # CLI `yamtype check --json` emits E006 and NEVER leaks host credentials
+    # CLI `yamtype check --json` exits 2 and NEVER leaks host credentials
     env = dict(os.environ)
     env["YAMTYPE_ROOT"] = str(proj)
     env.pop("YAMTYPE_ENV", None)
@@ -475,27 +473,41 @@ def test_critical4_config_yaml_symlink_escape_rejected_without_exfiltration(
         text=True,
         check=False,
     )
-    assert proc.returncode == 1
+    assert proc.returncode == 2
     assert cred_canary not in proc.stdout
     assert cred_canary not in proc.stderr
-    payload = json.loads(proc.stdout)
-    assert payload["ok"] is False
-    assert payload["diagnostics"][0]["code"] == "E006"
 
-    # Symlink loop and dangling symlink at config.yaml also rejected with E006
+    # Even when a valid !yamtype file coexists, escaping symlinks are completely ignored
+    _write_cfg(proj / "safe.yaml", "ok: !bool true\n")
+    loaded_safe = load_config_ir(root_env=str(proj), env_name=None)
+    assert [p.name for p in loaded_safe.config_files] == ["safe.yaml"]
+    assert [e.name for e in loaded_safe.root.entries] == ["ok"]
+
+    # Upward walk from nested subdir rejects escaping .yamtype symlink with E006
+    proj_rc_esc = tmp_path / "proj_rc_esc"
+    sub = proj_rc_esc / "sub"
+    sub.mkdir(parents=True)
+    _symlink_or_skip(proj_rc_esc / ".yamtype", outside_creds)
+    _write_cfg(proj_rc_esc / "app.yaml", "x: !int 1\n")
+    monkeypatch.delenv("YAMTYPE_ROOT", raising=False)
+    monkeypatch.chdir(sub)
+    with pytest.raises(YamtypeError) as exc_walk:
+        load_config_ir(env_name=None)
+    assert exc_walk.value.diagnostics[0].code == "E006"
+    assert cred_canary not in str(exc_walk.value)
+
+    # Symlink loop and dangling symlink at config.yaml are safely skipped (fail closed)
     proj_loop = tmp_path / "proj_loop"
     proj_loop.mkdir()
     _symlink_or_skip(proj_loop / "config.yaml", "config.yaml")
-    with pytest.raises(YamtypeError) as exc_loop:
-        find_config_root(str(proj_loop))
-    assert exc_loop.value.diagnostics[0].code == "E006"
+    with pytest.raises(FileNotFoundError):
+        load_config_ir(root_env=str(proj_loop), env_name=None)
 
     proj_dangling = tmp_path / "proj_dangling"
     proj_dangling.mkdir()
     _symlink_or_skip(proj_dangling / "config.yaml", tmp_path / "does_not_exist.yaml")
-    with pytest.raises(YamtypeError) as exc_dangling:
-        find_config_root(str(proj_dangling))
-    assert exc_dangling.value.diagnostics[0].code == "E006"
+    with pytest.raises(FileNotFoundError):
+        load_config_ir(root_env=str(proj_dangling), env_name=None)
 
 
 def test_critical4_settings_and_dotenv_containment_and_k8s_internal_symlinks(
@@ -510,7 +522,7 @@ def test_critical4_settings_and_dotenv_containment_and_k8s_internal_symlinks(
 
     proj = tmp_path / "proj"
     proj.mkdir()
-    _write(proj / "config.yaml", "tok: !env(str) SECRET\n")
+    _write_cfg(proj / "config.yaml", "tok: !env(str) SECRET\n")
 
     # Escaping .yamtype symlink -> E006
     _symlink_or_skip(proj / ".yamtype", outside_toml)
@@ -572,7 +584,7 @@ def test_critical4_settings_and_dotenv_containment_and_k8s_internal_symlinks(
     k8s.mkdir()
     snap = k8s / "..2026_05_01_00_00_00"
     snap.mkdir()
-    _write(snap / "config.yaml", "tok: !env(str) K8S_TOK\n")
+    _write_cfg(snap / "config.yaml", "tok: !env(str) K8S_TOK\n")
     _write(snap / ".yamtype", 'dotenv = "..data/.env"\n')
     _write(snap / ".env", "K8S_TOK=k8s-internal-secret\n")
     _symlink_or_skip(k8s / "..data", snap.name, target_is_directory=True)
@@ -595,18 +607,17 @@ def test_critical4_special_files_and_size_cap_rejected(
 ) -> None:
     monkeypatch.delenv("YAMTYPE_DOTENV", raising=False)
 
-    # 1. FIFO special files must fail immediately with E006 (never block/hang)
+    # 1. FIFO special files must fail immediately without blocking/hanging
     if hasattr(os, "mkfifo"):
         fifo_cfg_dir = tmp_path / "fifo_cfg"
         fifo_cfg_dir.mkdir()
         os.mkfifo(fifo_cfg_dir / "config.yaml")
-        with pytest.raises(YamtypeError) as exc_fifo_cfg:
-            find_config_root(str(fifo_cfg_dir))
-        assert exc_fifo_cfg.value.diagnostics[0].code == "E006"
+        with pytest.raises(FileNotFoundError):
+            load_config_ir(root_env=str(fifo_cfg_dir), env_name=None)
 
         fifo_env_dir = tmp_path / "fifo_env"
         fifo_env_dir.mkdir()
-        _write(fifo_env_dir / "config.yaml", "x: !env(str) FIFO_VAR\n")
+        _write_cfg(fifo_env_dir / "config.yaml", "x: !env(str) FIFO_VAR\n")
         os.mkfifo(fifo_env_dir / ".env")
         with pytest.raises(YamtypeError) as exc_fifo_env:
             load_dotenv_map(fifo_env_dir, True)
@@ -614,7 +625,7 @@ def test_critical4_special_files_and_size_cap_rejected(
 
         fifo_toml_dir = tmp_path / "fifo_toml"
         fifo_toml_dir.mkdir()
-        _write(fifo_toml_dir / "config.yaml", "x: !int 1\n")
+        _write_cfg(fifo_toml_dir / "config.yaml", "x: !int 1\n")
         os.mkfifo(fifo_toml_dir / ".yamtype")
         with pytest.raises(YamtypeError) as exc_fifo_toml:
             load_dotenv_setting(fifo_toml_dir)
@@ -625,20 +636,20 @@ def test_critical4_special_files_and_size_cap_rejected(
 
     big_cfg = tmp_path / "big_cfg"
     big_cfg.mkdir()
-    (big_cfg / "config.yaml").write_bytes(oversize_bytes)
+    (big_cfg / "config.yaml").write_bytes(b"!yamtype\n" + oversize_bytes)
     res_big_cfg = check_project(root_env=str(big_cfg), env_name=None)
     assert [d.code for d in res_big_cfg.diagnostics] == ["E006"]
 
     big_ov = tmp_path / "big_ov"
     big_ov.mkdir()
-    _write(big_ov / "config.yaml", "x: !int 1\n")
+    _write_cfg(big_ov / "config.yaml", "x: !int 1\n")
     (big_ov / "config.huge.yaml").write_bytes(oversize_bytes)
     res_big_ov = check_project(root_env=str(big_ov), env_name=None)
     assert [d.code for d in res_big_ov.diagnostics] == ["E006"]
 
     big_env = tmp_path / "big_env"
     big_env.mkdir()
-    _write(big_env / "config.yaml", "x: !env(str) BIG_VAR\n")
+    _write_cfg(big_env / "config.yaml", "x: !env(str) BIG_VAR\n")
     (big_env / ".env").write_bytes(oversize_bytes)
     with pytest.raises(YamtypeError) as exc_big_env:
         load_dotenv_map(big_env, True)
@@ -722,7 +733,7 @@ def test_high2_dotenv_disabled_by_default_opt_in_only(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Stray .env files are ignored by default unless explicitly opted in."""
-    _write(tmp_path / "config.yaml", "tok: !env(str) STRAY_ENV_SECRET\n")
+    _write_cfg(tmp_path / "config.yaml", "tok: !env(str) STRAY_ENV_SECRET\n")
     _write(tmp_path / ".env", "STRAY_ENV_SECRET=should-not-load-by-default\n")
     monkeypatch.delenv("STRAY_ENV_SECRET", raising=False)
     monkeypatch.delenv("YAMTYPE_DOTENV", raising=False)
@@ -753,7 +764,7 @@ def test_high2_yamtype_dotenv_invalid_values_fail_closed_e006(
     monkeypatch: pytest.MonkeyPatch,
     bad_val: str,
 ) -> None:
-    _write(tmp_path / "config.yaml", "x: !int 1\n")
+    _write_cfg(tmp_path / "config.yaml", "x: !int 1\n")
     monkeypatch.setenv("YAMTYPE_DOTENV", bad_val)
 
     with pytest.raises(YamtypeError) as exc_path:
@@ -769,7 +780,7 @@ def test_high2_empty_yamtype_env_and_root_fail_closed(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _write(tmp_path / "config.yaml", "x: !int 1\n")
+    _write_cfg(tmp_path / "config.yaml", "x: !int 1\n")
 
     # YAMTYPE_ENV="" fails closed with E012 across loader, check_project, runtime, CLI
     monkeypatch.setenv("YAMTYPE_ROOT", str(tmp_path))
@@ -840,12 +851,12 @@ def test_high2_check_project_reads_dotenv_lazily(
     (tmp_path / ".env").write_bytes(b"SECRET=\xff\xfe\n")
 
     # Case 1: config.yaml has zero !env tags -> .env is NEVER opened
-    _write(tmp_path / "config.yaml", "x: !int 1\n")
+    _write_cfg(tmp_path / "config.yaml", "x: !int 1\n")
     res_no_env = check_project(root_env=str(tmp_path), env_name=None, strict_env=True)
     assert res_no_env.diagnostics == ()
 
     # Case 2: all !env vars are already present in os.environ -> .env is NEVER opened
-    _write(tmp_path / "config.yaml", "tok: !env(str) ALREADY_SET_VAR\n")
+    _write_cfg(tmp_path / "config.yaml", "tok: !env(str) ALREADY_SET_VAR\n")
     monkeypatch.setenv("ALREADY_SET_VAR", "from-os-environ")
     res_all_set = check_project(root_env=str(tmp_path), env_name=None, strict_env=True)
     assert res_all_set.diagnostics == ()
@@ -1037,7 +1048,7 @@ def test_high3_parse_dotenv_hardening() -> None:
 def test_medium1_stub_permissions_0o644_and_out_symlink_replacement(tmp_path: Path) -> None:
     proj = tmp_path / "proj"
     proj.mkdir()
-    _write(proj / "config.yaml", "model:\n  lr: !float 0.01\n")
+    _write_cfg(proj / "config.yaml", "model:\n  lr: !float 0.01\n")
 
     # 1. Even under restrictive umask 0o077, generated stub is chmod 0o644
     out_stub = tmp_path / "stub_perm.pyi"
@@ -1105,7 +1116,7 @@ def test_medium2_posix_fork_safety_clears_cache_and_resets_lock(tmp_path: Path) 
     if not hasattr(os, "fork"):
         pytest.skip("os.fork unavailable on this platform")
 
-    _write(
+    _write_cfg(
         tmp_path / "config.yaml",
         "model:\n  lr: !float 0.05\nsecrets:\n  tok: !env(str) FORK_SECRET\n",
     )
@@ -1197,24 +1208,24 @@ def test_medium4_recursion_depth_dos_returns_structured_diagnostics(tmp_path: Pa
         with pytest.raises(TagParseError):
             parse_tag(bad_tag)
 
-    _write(tmp_path / "config.yaml", f"x: {deep_list_tag} []\n")
+    _write_cfg(tmp_path / "config.yaml", f"x: {deep_list_tag} []\n")
     res_tag = check_project(root_env=str(tmp_path), env_name=None)
     assert [d.code for d in res_tag.diagnostics] == ["E003"]
 
     # 2. Deeply nested YAML mappings -> E006 (never RecursionError)
     deep_map = "".join(f"{'  ' * i}k{i}:\n" for i in range(150)) + f"{'  ' * 150}leaf: !int 1\n"
-    _write(tmp_path / "config.yaml", deep_map)
+    _write_cfg(tmp_path / "config.yaml", deep_map)
     res_map = check_project(root_env=str(tmp_path), env_name=None)
     assert [d.code for d in res_map.diagnostics] == ["E006"]
 
     # 3. Deeply nested YAML flow sequences -> E006 (never RecursionError)
     deep_seq = "x: !list(int) " + ("[" * 150) + ("]" * 150) + "\n"
-    _write(tmp_path / "config.yaml", deep_seq)
+    _write_cfg(tmp_path / "config.yaml", deep_seq)
     res_seq = check_project(root_env=str(tmp_path), env_name=None)
     assert [d.code for d in res_seq.diagnostics] == ["E006"]
 
     # 4. Deeply nested overlay -> E006
-    _write(tmp_path / "config.yaml", "a: !int 1\n")
+    _write_cfg(tmp_path / "config.yaml", "a: !int 1\n")
     _write(tmp_path / "config.deep.yaml", deep_map)
     res_ov = check_project(root_env=str(tmp_path), env_name=None)
     assert [d.code for d in res_ov.diagnostics] == ["E006"]
@@ -1235,12 +1246,12 @@ def test_medium5_unicode_nfkc_identifier_hygiene(tmp_path: Path) -> None:
         "cafe\u0301",  # NFD combining acute
     ]
     for bad_key in spoof_keys:
-        _write(tmp_path / "config.yaml", f"{bad_key}: !int 1\n")
+        _write_cfg(tmp_path / "config.yaml", f"{bad_key}: !int 1\n")
         res = check_project(root_env=str(tmp_path), env_name=None)
         assert [d.code for d in res.diagnostics] == ["E004"], f"Expected E004 for {bad_key!r}"
 
     # Valid NFKC Unicode identifiers continue working cleanly
-    _write(tmp_path / "config.yaml", "café:\n  größe: !float 1.5\n  \U00020000: !int 9\n")
+    _write_cfg(tmp_path / "config.yaml", "café:\n  größe: !float 1.5\n  \U00020000: !int 9\n")
     loaded = load_config_ir(root_env=str(tmp_path), env_name=None)
     assert len(loaded.root.entries) == 1
     assert loaded.root.entries[0].name == "café"
@@ -1261,7 +1272,7 @@ def test_low1_env_var_name_rejects_ascii_control_chars(tmp_path: Path) -> None:
         'v: !env "RLO\\u202eEVIL"\n',
         'v: !env "ZWSP\\u200bVAR"\n',
     ):
-        _write(tmp_path / "config.yaml", bad_yaml)
+        _write_cfg(tmp_path / "config.yaml", bad_yaml)
         res = check_project(root_env=str(tmp_path), env_name=None)
         assert [d.code for d in res.diagnostics] == ["E002"], f"Failed on {bad_yaml!r}"
 
@@ -1281,12 +1292,12 @@ def test_low2_url_rejects_backslashes_and_zero_width_chars_and_path_oracle_unifi
         'u: !url "https://example.com/\u202espoof"',
     ]
     for bad_url in bad_urls:
-        _write(tmp_path / "config.yaml", bad_url + "\n")
+        _write_cfg(tmp_path / "config.yaml", bad_url + "\n")
         res = check_project(root_env=str(tmp_path), env_name=None)
         assert [d.code for d in res.diagnostics] == ["E002"], f"Failed on {bad_url!r}"
 
     # Unified PathSpec redacted error message (ENOENT vs PermissionError vs symlink loop)
-    _write(tmp_path / "config.yaml", "p: !env(path(exists)) SECRET_PATH\n")
+    _write_cfg(tmp_path / "config.yaml", "p: !env(path(exists)) SECRET_PATH\n")
     loaded = load_config_ir(root_env=str(tmp_path), env_name=None)
     from yamtype._loader import EnvBindingIR, LeafIR
 
@@ -1329,8 +1340,16 @@ def test_low2_url_rejects_backslashes_and_zero_width_chars_and_path_oracle_unifi
 
 
 def test_low5_and_low6_pure_yaml_and_hardened_workflows() -> None:
-    loader_src = (_SRC_PKG / "_loader.py").read_text(encoding="utf-8")
-    assert 'YAML(typ="base", pure=True)' in loader_src
+    assert not (_REPO_ROOT / "agenthelp.md").exists()
+    yaml_src = (_SRC_PKG / "_yaml.py").read_text(encoding="utf-8")
+    assert 'YAML(typ="base", pure=True)' in yaml_src
+    for py_file in _SRC_PKG.glob("*.py"):
+        src = py_file.read_text(encoding="utf-8")
+        for line in src.splitlines():
+            if "YAML(" in line:
+                assert 'YAML(typ="base", pure=True)' in line, (
+                    f"Unsafe YAML() usage in {py_file.name}: {line}"
+                )
 
     from ruamel.yaml import YAML
 

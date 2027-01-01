@@ -2,12 +2,15 @@ from __future__ import annotations
 
 import math
 import re
-from typing import NamedTuple, TypeAlias
+from collections.abc import Callable
+from typing import NamedTuple, NoReturn, TypeAlias, TypeVar
 from urllib.parse import unquote
 
+_NumT = TypeVar("_NumT", int, float)
+
 _HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
-_INT_RE = re.compile(r"^[+-]?[0-9]+$")
-_FLOAT_RE = re.compile(r"^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$")
+INT_RE = re.compile(r"^[+-]?[0-9]+$")
+FLOAT_RE = re.compile(r"^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$")
 _FORBIDDEN_TAG_CHARS = frozenset(" \t\r\n,[]{}!")
 _ENUM_FORBIDDEN_CHARS = frozenset(" \t\r\n,[]{}();=!")
 _TAG_NAME_RE = re.compile(r"[a-z]+")
@@ -66,6 +69,13 @@ class YamtypeError(Exception):
 
     def __reduce__(self) -> tuple[type[YamtypeError], tuple[tuple[Diagnostic, ...]]]:
         return (YamtypeError, (self.diagnostics,))
+
+
+def raise_yamtype_error(diagnostics: tuple[Diagnostic, ...] | Diagnostic) -> NoReturn:
+    """Raise YamtypeError with cleared exception context so caller chains never leak."""
+    err = YamtypeError(diagnostics)
+    err.__context__ = None
+    raise err from None
 
 
 class TagParseError(ValueError):
@@ -321,7 +331,7 @@ def _forbid_args(name: str, args: tuple[str, ...] | None) -> None:
 
 
 def _parse_non_neg_int(raw: str, param_name: str, tag_name: str) -> int:
-    if not _INT_RE.fullmatch(raw):
+    if not INT_RE.fullmatch(raw):
         raise TagParseError(
             f"Parameter '{param_name}' on '!{tag_name}' must be an integer: {raw!r}"
         )
@@ -363,7 +373,7 @@ def _parse_min_max(tag_name: str, args: tuple[str, ...] | None) -> tuple[int | N
 
 
 def _parse_int_literal(raw: str) -> int:
-    if not _INT_RE.fullmatch(raw):
+    if not INT_RE.fullmatch(raw):
         raise TagParseError(f"Invalid integer bound {raw!r}")
     try:
         return int(raw)
@@ -372,7 +382,7 @@ def _parse_int_literal(raw: str) -> int:
 
 
 def _parse_float_literal(raw: str) -> float:
-    if not _FLOAT_RE.fullmatch(raw):
+    if not FLOAT_RE.fullmatch(raw):
         raise TagParseError(f"Invalid float bound {raw!r}")
     val = float(raw)
     if not math.isfinite(val):
@@ -397,53 +407,66 @@ def _validate_numeric_bounds(
         raise TagParseError(f"Contradictory bounds on '!{tag_name}': gt={gt} >= lt={lt}")
 
 
-def _parse_int_bounds(
+def _parse_numeric_bounds(
+    tag_name: str,
     args: tuple[str, ...] | None,
-) -> tuple[int | None, int | None, int | None, int | None]:
+    parse_literal: Callable[[str], _NumT],
+) -> tuple[_NumT | None, _NumT | None, _NumT | None, _NumT | None]:
     if args is None:
         return None, None, None, None
 
     has_named = any("=" in a for a in args)
     has_pos = any("=" not in a for a in args)
     if has_named and has_pos:
-        raise TagParseError("Cannot mix positional range '(lo;hi)' with named bounds on '!int'")
+        raise TagParseError(
+            f"Cannot mix positional range '(lo;hi)' with named bounds on '!{tag_name}'"
+        )
 
     if has_pos:
         if len(args) != 2:
-            raise TagParseError("Positional range on '!int' requires exactly two bounds '(lo;hi)'")
-        lo = _parse_int_literal(args[0])
-        hi = _parse_int_literal(args[1])
+            raise TagParseError(
+                f"Positional range on '!{tag_name}' requires exactly two bounds '(lo;hi)'"
+            )
+        lo = parse_literal(args[0])
+        hi = parse_literal(args[1])
         if lo > hi:
-            raise TagParseError(f"Invalid range on '!int': {lo} > {hi}")
+            raise TagParseError(f"Invalid range on '!{tag_name}': {lo} > {hi}")
         return lo, None, hi, None
 
-    ge: int | None = None
-    gt: int | None = None
-    le: int | None = None
-    lt: int | None = None
+    ge: _NumT | None = None
+    gt: _NumT | None = None
+    le: _NumT | None = None
+    lt: _NumT | None = None
     for arg in args:
         k, v = arg.split("=", 1)
-        val = _parse_int_literal(v)
+        if k not in ("ge", "gt", "le", "lt"):
+            raise TagParseError(f"Unknown bound parameter {k!r} on '!{tag_name}'")
+        val = parse_literal(v)
         if k == "ge":
             if ge is not None or gt is not None:
-                raise TagParseError("Duplicate lower bound on '!int'")
+                raise TagParseError(f"Duplicate lower bound on '!{tag_name}'")
             ge = val
         elif k == "gt":
             if ge is not None or gt is not None:
-                raise TagParseError("Duplicate lower bound on '!int'")
+                raise TagParseError(f"Duplicate lower bound on '!{tag_name}'")
             gt = val
         elif k == "le":
             if le is not None or lt is not None:
-                raise TagParseError("Duplicate upper bound on '!int'")
+                raise TagParseError(f"Duplicate upper bound on '!{tag_name}'")
             le = val
-        elif k == "lt":
-            if le is not None or lt is not None:
-                raise TagParseError("Duplicate upper bound on '!int'")
-            lt = val
         else:
-            raise TagParseError(f"Unknown bound parameter {k!r} on '!int'")
+            if le is not None or lt is not None:
+                raise TagParseError(f"Duplicate upper bound on '!{tag_name}'")
+            lt = val
 
-    _validate_numeric_bounds("int", ge, gt, le, lt)
+    _validate_numeric_bounds(tag_name, ge, gt, le, lt)
+    return ge, gt, le, lt
+
+
+def _parse_int_bounds(
+    args: tuple[str, ...] | None,
+) -> tuple[int | None, int | None, int | None, int | None]:
+    ge, gt, le, lt = _parse_numeric_bounds("int", args, _parse_int_literal)
     if gt is not None and lt is not None and gt + 1 >= lt:
         raise TagParseError(f"Contradictory bounds on '!int': no integer satisfies {gt} < x < {lt}")
     return ge, gt, le, lt
@@ -452,53 +475,7 @@ def _parse_int_bounds(
 def _parse_float_bounds(
     args: tuple[str, ...] | None,
 ) -> tuple[float | None, float | None, float | None, float | None]:
-    if args is None:
-        return None, None, None, None
-
-    has_named = any("=" in a for a in args)
-    has_pos = any("=" not in a for a in args)
-    if has_named and has_pos:
-        raise TagParseError("Cannot mix positional range '(lo;hi)' with named bounds on '!float'")
-
-    if has_pos:
-        if len(args) != 2:
-            raise TagParseError(
-                "Positional range on '!float' requires exactly two bounds '(lo;hi)'"
-            )
-        lo = _parse_float_literal(args[0])
-        hi = _parse_float_literal(args[1])
-        if lo > hi:
-            raise TagParseError(f"Invalid range on '!float': {lo} > {hi}")
-        return lo, None, hi, None
-
-    ge: float | None = None
-    gt: float | None = None
-    le: float | None = None
-    lt: float | None = None
-    for arg in args:
-        k, v = arg.split("=", 1)
-        val = _parse_float_literal(v)
-        if k == "ge":
-            if ge is not None or gt is not None:
-                raise TagParseError("Duplicate lower bound on '!float'")
-            ge = val
-        elif k == "gt":
-            if ge is not None or gt is not None:
-                raise TagParseError("Duplicate lower bound on '!float'")
-            gt = val
-        elif k == "le":
-            if le is not None or lt is not None:
-                raise TagParseError("Duplicate upper bound on '!float'")
-            le = val
-        elif k == "lt":
-            if le is not None or lt is not None:
-                raise TagParseError("Duplicate upper bound on '!float'")
-            lt = val
-        else:
-            raise TagParseError(f"Unknown bound parameter {k!r} on '!float'")
-
-    _validate_numeric_bounds("float", ge, gt, le, lt)
-    return ge, gt, le, lt
+    return _parse_numeric_bounds("float", args, _parse_float_literal)
 
 
 def _parse_enum(args: tuple[str, ...] | None, *, nullable: bool) -> EnumSpec:

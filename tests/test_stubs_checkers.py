@@ -158,7 +158,7 @@ def test_in_process_venv_match_and_sync_check(
     proj = tmp_path / "proj"
     proj.mkdir()
     (proj / "config.yaml").write_text(
-        """
+        """!yamtype
 top_env: !env(int)? TOP_INT
 top_str: !str hello
 sec:
@@ -193,7 +193,7 @@ sec:
 
 def test_stub_bottom_up_order_and_collision_disambiguation(tmp_path: Path) -> None:
     (tmp_path / "config.yaml").write_text(
-        """
+        """!yamtype
 train:
   model:
     lr: !float 0.01
@@ -258,7 +258,7 @@ def test_synced_venv_passes_valid_and_rejects_invalid_in_all_three_checkers(
     work.mkdir()
 
     (proj / "config.yaml").write_text(
-        """
+        """!yamtype
 # Model hyperparameters
 model:
   # Model family name
@@ -390,7 +390,7 @@ def test_collision_torture_test_in_all_three_checkers(tmp_path: Path) -> None:
     # Nested key: float
     # Comment with C:\users\name and """
     (proj / "config.yaml").write_text(
-        r'''
+        r'''!yamtype
 # Comment with C:\users\name and """ triple quotes
 datetime:
   created: !datetime 2026-12-30T10:00:00Z
@@ -442,7 +442,7 @@ def test_strict_checkers_with_quoted_section_unicode_and_tricky_keys(tmp_path: P
     work.mkdir()
 
     (proj / "config.yaml").write_text(
-        """
+        """!yamtype
 café:
   größe: !float 1.5
   \U00020000: !int 9
@@ -506,7 +506,7 @@ def test_strict_checkers_soft_keywords_builtins_nested_containers_and_disambigua
     work.mkdir()
 
     (proj / "config.yaml").write_text(
-        """
+        """!yamtype
 type:
   match: !str exact
   case: !int 1
@@ -642,6 +642,10 @@ def test_clean_room_wheel_build_install_and_end_to_end(tmp_path: Path) -> None:
     with zipfile.ZipFile(wheel_path) as zf:
         names = set(zf.namelist())
         assert "yamtype/__init__.py" in names
+        assert "yamtype/_discovery.py" in names
+        assert "yamtype/_loader.py" in names
+        assert "yamtype/_tree.py" in names
+        assert "yamtype/_yaml.py" in names
         assert "yamtype/py.typed" in names
         assert "yamtype/__init__.pyi" not in names
 
@@ -667,8 +671,10 @@ def test_clean_room_wheel_build_install_and_end_to_end(tmp_path: Path) -> None:
     other = tmp_path / "other"
     proj.mkdir()
     other.mkdir()
+    (proj / "pyproject.toml").write_text('[project]\nname = "demo"\n', encoding="utf-8")
     (proj / "config.yaml").write_text(
-        "model:\n  lr: !float(0.0;1.0) 0.05\n  secret: !env(str;default=dev%20tok) E2E_TOK\n",
+        "!yamtype\nmodel:\n  lr: !float(0.0;1.0) 0.05\n"
+        "  secret: !env(str;default=dev%20tok) E2E_TOK\n",
         encoding="utf-8",
     )
     (proj / "config.prod.yaml").write_text("model:\n  lr: 0.01\n", encoding="utf-8")
@@ -680,10 +686,12 @@ def test_clean_room_wheel_build_install_and_end_to_end(tmp_path: Path) -> None:
     run_env.pop("YAMTYPE_ENV", None)
     run_env.pop("E2E_TOK", None)
 
-    # Check, sync, sync --check, and runtime read (including chdir after yp.check())
+    # Check, tree, sync, sync --check, and runtime read (including chdir after yp.check())
     for args in (
         ["-m", "yamtype._cli", "--version"],
         ["-m", "yamtype._cli", "check", "--strict-env"],
+        ["-m", "yamtype._cli", "tree"],
+        ["-m", "yamtype._cli", "tree", "--env", "prod", "--json"],
         ["-m", "yamtype._cli", "sync"],
         ["-m", "yamtype._cli", "sync", "--check"],
     ):
@@ -717,3 +725,80 @@ def test_clean_room_wheel_build_install_and_end_to_end(tmp_path: Path) -> None:
     )
     for name, (rc, out) in _run_checkers(work, venv_dir, vpy, "app.py", strict=True).items():
         assert rc == 0, f"{name} failed:\n{out}"
+
+
+def test_multifile_stubs_source_locations_and_all_three_checkers(tmp_path: Path) -> None:
+    venv_dir, vpy, pkg_dir = _create_isolated_venv(tmp_path)
+    proj = tmp_path / "proj"
+    work = tmp_path / "work"
+    (proj / "src" / "pricing").mkdir(parents=True)
+    (proj / "deploy").mkdir(parents=True)
+    work.mkdir()
+
+    (proj / "config.yaml").write_text(
+        "!yamtype\n# Top-level flag\nbogof: !bool true\nmodel:\n  lr: !float(0.0;1.0) 0.01\n",
+        encoding="utf-8",
+    )
+    (proj / "src" / "pricing" / "promos.yaml").write_text(
+        "# Promotions settings\n"
+        "!yamtype(promos)\n"
+        "\n"
+        "# Max discount fraction\n"
+        "max_discount: !float(0.0;0.75) 0.40\n"
+        "tiers: !list(str;min=1) [gold, silver]\n",
+        encoding="utf-8",
+    )
+    (proj / "deploy" / "service.yml").write_text(
+        "!yamtype(io)\nendpoint: !url https://api.example.com\n",
+        encoding="utf-8",
+    )
+    (proj / "docker-compose.yml").write_text("services:\n  web:\n    image: nginx\n", "utf-8")
+
+    sync_res = sync_stubs(out=pkg_dir / "__init__.pyi", root_env=str(proj))
+    assert sync_res.up_to_date
+    stub_text = (pkg_dir / "__init__.pyi").read_text(encoding="utf-8")
+    ast.parse(stub_text)
+
+    # Exact relative POSIX source locations on every field and section in __init__.pyi
+    assert "config.yaml:3" in stub_text
+    assert "Top-level flag" in stub_text
+    assert "config.yaml:4" in stub_text
+    assert "config.yaml:5" in stub_text
+    assert "src/pricing/promos.yaml:2" in stub_text
+    assert "Promotions settings" in stub_text
+    assert "src/pricing/promos.yaml:5" in stub_text
+    assert "Max discount fraction" in stub_text
+    assert "src/pricing/promos.yaml:6" in stub_text
+    assert "deploy/service.yml:1" in stub_text
+    assert "deploy/service.yml:2" in stub_text
+
+    (work / "valid_multi.py").write_text(
+        """
+import yamtype as yp
+
+b: bool = yp.bogof
+lr: float = yp.model.lr
+disc: float = yp.promos.max_discount
+tiers: tuple[str, ...] = yp.promos.tiers
+ep: str = yp.io.endpoint
+
+def use_promos(p: "yp._Promos") -> float:
+    return p.max_discount
+
+out: float = use_promos(yp.promos)
+""",
+        encoding="utf-8",
+    )
+    for checker, (rc, out) in _run_checkers(
+        work, venv_dir, vpy, "valid_multi.py", strict=True
+    ).items():
+        assert rc == 0, f"{checker} failed on valid_multi.py:\n{out}"
+
+    (work / "bad_multi.py").write_text(
+        "import yamtype as yp\nbad: int = yp.promos.max_discount\n",
+        encoding="utf-8",
+    )
+    for checker, (rc, out) in _run_checkers(
+        work, venv_dir, vpy, "bad_multi.py", strict=True
+    ).items():
+        assert rc != 0, f"{checker} should fail on bad_multi.py:\n{out}"

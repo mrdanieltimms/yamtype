@@ -7,7 +7,7 @@ from collections.abc import Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple, NoReturn, TypeVar, cast
 
-from ._grammar import EnvSpec, YamtypeError
+from ._grammar import EnvSpec, raise_yamtype_error
 
 if TYPE_CHECKING:
     from ._loader import SectionIR
@@ -22,7 +22,6 @@ class _CacheEntry(NamedTuple):
     node: _FrozenNode
 
 
-_UNSET = object()
 _lock: threading.Lock = threading.Lock()
 _env_lock: threading.Lock = threading.Lock()
 _fork_gen: int = 0
@@ -67,11 +66,10 @@ class _EnvCell:
     """
 
     __slots__ = (
+        "_cache",
         "_config_root",
         "_ctx",
         "_dotenv_setting",
-        "_resolved",
-        "_resolved_gen",
         "_spec",
         "_var_name",
     )
@@ -89,19 +87,18 @@ class _EnvCell:
         object.__setattr__(self, "_config_root", config_root)
         object.__setattr__(self, "_dotenv_setting", dotenv_setting)
         object.__setattr__(self, "_ctx", ctx)
-        object.__setattr__(self, "_resolved", _UNSET)
-        object.__setattr__(self, "_resolved_gen", -1)
+        object.__setattr__(self, "_cache", None)
 
     def resolve(self) -> object:
         gen = _fork_gen
-        cached = object.__getattribute__(self, "_resolved")
-        if cached is not _UNSET and object.__getattribute__(self, "_resolved_gen") == gen:
-            return cached
+        cached: tuple[int, object] | None = object.__getattribute__(self, "_cache")
+        if cached is not None and cached[0] == gen:
+            return cached[1]
         with _env_lock:
             gen = _fork_gen
-            cached = object.__getattribute__(self, "_resolved")
-            if cached is not _UNSET and object.__getattribute__(self, "_resolved_gen") == gen:
-                return cached
+            cached = object.__getattribute__(self, "_cache")
+            if cached is not None and cached[0] == gen:
+                return cached[1]
             from ._validator import resolve_env_value
 
             val = resolve_env_value(
@@ -111,8 +108,7 @@ class _EnvCell:
                 object.__getattribute__(self, "_dotenv_setting"),
                 ctx=object.__getattribute__(self, "_ctx"),
             )
-            object.__setattr__(self, "_resolved", val)
-            object.__setattr__(self, "_resolved_gen", gen)
+            object.__setattr__(self, "_cache", (gen, val))
             return val
 
     def identity_tuple(self) -> tuple[str, EnvSpec, str, bool | str]:
@@ -179,10 +175,7 @@ class _FrozenDict(Mapping[K, V]):
 
     def __getitem__(self, key: K) -> V:
         data: dict[K, V] = object.__getattribute__(self, "_data")
-        val = data[key]
-        if isinstance(val, _EnvCell):
-            return cast(V, val.resolve())
-        return val
+        return cast(V, _resolve_if_env(data[key]))
 
     def __iter__(self) -> Iterator[K]:
         data: dict[K, V] = object.__getattribute__(self, "_data")
@@ -339,7 +332,7 @@ def _load_and_cache(cache_key: tuple[str | None, str | None]) -> _FrozenNode:
 
 
 def get_top_level(name: str) -> object:
-    """Resolve a top-level attribute from config.yaml via PEP 562 __getattr__."""
+    """Resolve a top-level attribute from discovered !yamtype files via PEP 562 __getattr__."""
     if name.startswith("_"):
         raise AttributeError(f"module 'yamtype' has no attribute {name!r}")
     cache_key = (os.environ.get("YAMTYPE_ROOT"), os.environ.get("YAMTYPE_ENV"))
@@ -352,7 +345,7 @@ def get_top_level(name: str) -> object:
 
 
 def check(*, strict_env: bool = True) -> None:
-    """Eagerly validate config.yaml, active overlay, and (optionally) all !env values."""
+    """Eagerly validate discovered !yamtype files, active overlays, and !env values."""
     from ._loader import check_project
 
     cache_key = (os.environ.get("YAMTYPE_ROOT"), os.environ.get("YAMTYPE_ENV"))
@@ -366,9 +359,7 @@ def check(*, strict_env: bool = True) -> None:
         mapping_factory=_make_frozen_dict if cached is None else dict,
     )
     if result.diagnostics:
-        err = YamtypeError(result.diagnostics)
-        err.__context__ = None
-        raise err from None
+        raise_yamtype_error(result.diagnostics)
     if cached is None and result.active_root is not None:
         with _lock:
             if cache_key not in _CACHE:

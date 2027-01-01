@@ -6,10 +6,10 @@ import re
 import stat
 import tomllib
 from collections.abc import Iterator, Mapping
-from pathlib import Path
-from typing import NoReturn, cast
+from pathlib import Path, PurePosixPath, PureWindowsPath
+from typing import BinaryIO, NamedTuple, NoReturn, cast
 
-from ._grammar import Diagnostic, YamtypeError
+from ._grammar import Diagnostic, raise_yamtype_error
 
 MAX_CONFIG_FILE_BYTES: int = 10 * 1024 * 1024  # 10 MiB
 
@@ -62,41 +62,58 @@ EMPTY_ENV_MAP: _RedactedEnvMap = _RedactedEnvMap({})
 
 
 def _raise_e006(message: str, *, file: str | None = None) -> NoReturn:
-    err = YamtypeError(Diagnostic(code="E006", message=message, file=file))
-    err.__context__ = None
-    raise err from None
+    raise_yamtype_error(Diagnostic(code="E006", message=message, file=file))
 
 
-def safe_read_file_bytes(
+def is_existing_non_dir(path: Path) -> bool:
+    """Return True if path exists (without following symlinks) and is not a real directory."""
+    return os.path.lexists(path) and (path.is_symlink() or not path.is_dir())
+
+
+class SafeOpenResult(NamedTuple):
+    """Result of verifying containment and opening a regular file read-only."""
+
+    fh: BinaryIO | None
+    error: str | None
+    is_contained_regular: bool = False
+
+
+def open_safe_regular_file(
     path: Path,
     config_root: Path,
     *,
     label: str,
-    max_bytes: int = MAX_CONFIG_FILE_BYTES,
-) -> tuple[bytes | None, str | None]:
-    """Safely verify containment, regular-file type, and size limit before reading bytes."""
-    path_str = str(path)
-    if "\x00" in path_str:
-        return None, f"Invalid {label} path: contains null byte"
+    max_bytes: int | None = None,
+    root_resolved: bool = False,
+) -> SafeOpenResult:
+    """Verify root containment, regular-file type, and optional size limit, then open read-only."""
+    if "\x00" in str(path):
+        return SafeOpenResult(None, f"Invalid {label} path: contains null byte")
 
     try:
-        resolved_root = config_root.resolve()
+        resolved_root = config_root if root_resolved else config_root.resolve()
         resolved_path = path.resolve(strict=True)
     except (OSError, RuntimeError, ValueError):
-        return None, f"Failed to resolve {label}: broken symlink, symlink loop, or missing file"
+        return SafeOpenResult(
+            None, f"Failed to resolve {label}: broken symlink, symlink loop, or missing file"
+        )
 
     if not resolved_path.is_relative_to(resolved_root):
-        return None, f"Refusing to read {label}: path resolves outside config root"
+        return SafeOpenResult(None, f"Refusing to read {label}: path resolves outside config root")
 
     try:
         st = os.stat(resolved_path)
     except OSError:
-        return None, f"Failed to stat {label}"
+        return SafeOpenResult(None, f"Failed to stat {label}")
 
     if not stat.S_ISREG(st.st_mode):
-        return None, f"Refusing to read {label}: not a regular file"
-    if st.st_size > max_bytes:
-        return None, f"Refusing to read {label}: file exceeds maximum size of {max_bytes} bytes"
+        return SafeOpenResult(None, f"Refusing to read {label}: not a regular file")
+    if max_bytes is not None and st.st_size > max_bytes:
+        return SafeOpenResult(
+            None,
+            f"Refusing to read {label}: file exceeds maximum size of {max_bytes} bytes",
+            is_contained_regular=True,
+        )
 
     open_flags = (
         os.O_RDONLY
@@ -109,23 +126,46 @@ def safe_read_file_bytes(
         fd = os.open(resolved_path, open_flags)
         fst = os.fstat(fd)
         if not stat.S_ISREG(fst.st_mode):
-            os.close(fd)
-            fd = None
-            return None, f"Refusing to read {label}: not a regular file"
-        if fst.st_size > max_bytes:
-            os.close(fd)
-            fd = None
-            return (
+            return SafeOpenResult(None, f"Refusing to read {label}: not a regular file")
+        if max_bytes is not None and fst.st_size > max_bytes:
+            return SafeOpenResult(
                 None,
                 f"Refusing to read {label}: file exceeds maximum size of {max_bytes} bytes",
+                is_contained_regular=True,
             )
-        with os.fdopen(fd, "rb") as fh:
-            fd = None
-            raw = fh.read(max_bytes + 1)
+        fh = os.fdopen(fd, "rb")
+        fd = None
+        return SafeOpenResult(fh, None, is_contained_regular=True)
     except OSError:
+        return SafeOpenResult(None, f"Failed to read {label}", is_contained_regular=True)
+    finally:
         if fd is not None:
             with contextlib.suppress(OSError):
                 os.close(fd)
+
+
+def safe_read_file_bytes(
+    path: Path,
+    config_root: Path,
+    *,
+    label: str,
+    max_bytes: int = MAX_CONFIG_FILE_BYTES,
+    root_resolved: bool = False,
+) -> tuple[bytes | None, str | None]:
+    """Safely verify containment, regular-file type, and size limit before reading bytes."""
+    opened = open_safe_regular_file(
+        path,
+        config_root,
+        label=label,
+        max_bytes=max_bytes,
+        root_resolved=root_resolved,
+    )
+    if opened.error is not None or opened.fh is None:
+        return None, opened.error or f"Failed to read {label}"
+    try:
+        with opened.fh:
+            raw = opened.fh.read(max_bytes + 1)
+    except OSError:
         return None, f"Failed to read {label}"
 
     if len(raw) > max_bytes:
@@ -327,22 +367,82 @@ def _read_and_parse_toml(
     return data, None
 
 
-def load_dotenv_setting(config_root: Path) -> bool | str:
-    """Read optional dotenv setting from <root>/.yamtype or <root>/pyproject.toml.
+class ProjectSettings(NamedTuple):
+    """Project-level settings loaded from <root>/.yamtype or [tool.yamtype] in pyproject.toml."""
 
-    Defaults to False (opt-in) so production environments never load stray .env files
-    accidentally. Opt in locally via `dotenv = true` / `".env.local"` or `YAMTYPE_DOTENV=1`.
-    """
-    yamtype_rc = config_root / ".yamtype"
-    if os.path.lexists(yamtype_rc) and not (not yamtype_rc.is_symlink() and yamtype_rc.is_dir()):
-        return _parse_dotenv_from_toml(yamtype_rc, config_root, nested=False)
-    pyproject = config_root / "pyproject.toml"
-    if os.path.lexists(pyproject) and not (not pyproject.is_symlink() and pyproject.is_dir()):
-        return _parse_dotenv_from_toml(pyproject, config_root, nested=True)
-    return False
+    dotenv: bool | str = False
+    exclude: tuple[str, ...] = ()
 
 
-def _parse_dotenv_from_toml(path: Path, config_root: Path, *, nested: bool) -> bool | str:
+def _parse_exclude_setting(raw: object, path: Path) -> tuple[str, ...]:
+    if not isinstance(raw, list):
+        _raise_e006(
+            f"Invalid 'exclude' setting in {path.name}: expected a list of relative path strings",
+            file=str(path),
+        )
+    raw_list = cast(list[object], raw)
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for item in raw_list:
+        if not isinstance(item, str) or not item.strip():
+            _raise_e006(
+                f"Invalid 'exclude' entry in {path.name}: expected non-empty relative path string",
+                file=str(path),
+            )
+        if "\x00" in item:
+            _raise_e006(
+                f"Invalid 'exclude' entry in {path.name}: path contains null byte",
+                file=str(path),
+            )
+        if (
+            item.startswith(("/", "\\"))
+            or Path(item).is_absolute()
+            or PureWindowsPath(item).is_absolute()
+            or bool(PureWindowsPath(item).drive)
+        ):
+            _raise_e006(
+                f"Invalid 'exclude' entry {item!r} in {path.name}: "
+                "must be a relative path inside project root",
+                file=str(path),
+            )
+        posix_raw = item.replace("\\", "/")
+        raw_parts = [p for p in posix_raw.split("/") if p not in ("", ".")]
+        if any(p == ".." for p in raw_parts):
+            _raise_e006(
+                f"Invalid 'exclude' entry {item!r} in {path.name}: "
+                "'..' path traversal is not allowed",
+                file=str(path),
+            )
+        if not raw_parts:
+            _raise_e006(
+                f"Invalid 'exclude' entry {item!r} in {path.name}: "
+                "must name a relative file or directory inside project root",
+                file=str(path),
+            )
+        rel_posix = PurePosixPath(*raw_parts).as_posix()
+        if rel_posix not in seen:
+            seen.add(rel_posix)
+            normalized.append(rel_posix)
+    return tuple(normalized)
+
+
+def _resolve_dotenv_candidate(
+    config_root: Path,
+    raw_path: str,
+    *,
+    error_file: str | None = None,
+) -> Path:
+    if not raw_path.strip():
+        _raise_e006("Invalid .env path: path must not be empty", file=error_file)
+    if "\x00" in raw_path:
+        _raise_e006("Invalid .env path: contains null byte", file=error_file)
+    p = Path(raw_path)
+    candidate = p if p.is_absolute() else (config_root / p)
+    _validate_dotenv_target(config_root, candidate, error_file=error_file)
+    return candidate
+
+
+def _parse_settings_from_toml(path: Path, config_root: Path, *, nested: bool) -> ProjectSettings:
     raw_data, err_msg = _read_and_parse_toml(path, config_root)
     if err_msg is not None or raw_data is None:
         _raise_e006(err_msg or f"Failed to parse {path.name}", file=str(path))
@@ -351,57 +451,62 @@ def _parse_dotenv_from_toml(path: Path, config_root: Path, *, nested: bool) -> b
     if nested:
         tool = raw_data.get("tool")
         if not isinstance(tool, Mapping):
-            return False
+            return ProjectSettings()
         tool_map = cast(Mapping[str, object], tool)
         yamtype_tbl = tool_map.get("yamtype")
         if not isinstance(yamtype_tbl, Mapping):
-            return False
+            return ProjectSettings()
         section = cast(Mapping[str, object], yamtype_tbl)
 
-    if "dotenv" not in section:
-        return False
-
-    raw = section["dotenv"]
-    if isinstance(raw, bool):
-        return raw
-    if isinstance(raw, str) and raw.strip():
-        if "\x00" in raw:
+    dotenv_val: bool | str = False
+    if "dotenv" in section:
+        raw_dotenv = section["dotenv"]
+        if isinstance(raw_dotenv, bool):
+            dotenv_val = raw_dotenv
+        elif isinstance(raw_dotenv, str) and raw_dotenv.strip():
+            _resolve_dotenv_candidate(config_root, raw_dotenv, error_file=str(path))
+            dotenv_val = raw_dotenv
+        else:
             _raise_e006(
-                f"Invalid 'dotenv' setting in {path.name}: path contains null byte",
+                f"Invalid 'dotenv' setting in {path.name}: expected bool or non-empty path",
                 file=str(path),
             )
-        p = Path(raw)
-        candidate = p if p.is_absolute() else (config_root / p)
-        _validate_dotenv_target(config_root, candidate, error_file=str(path))
-        return raw
-    _raise_e006(
-        f"Invalid 'dotenv' setting in {path.name}: expected bool or non-empty path",
-        file=str(path),
-    )
+
+    exclude_val: tuple[str, ...] = ()
+    if "exclude" in section:
+        exclude_val = _parse_exclude_setting(section["exclude"], path)
+
+    return ProjectSettings(dotenv=dotenv_val, exclude=exclude_val)
+
+
+def load_project_settings(config_root: Path) -> ProjectSettings:
+    """Read optional settings from <root>/.yamtype (TOML) if present, else [tool.yamtype].
+
+    Defaults to dotenv=False (opt-in) and exclude=() so production environments never
+    load stray .env files accidentally.
+    """
+    yamtype_rc = config_root / ".yamtype"
+    if is_existing_non_dir(yamtype_rc):
+        return _parse_settings_from_toml(yamtype_rc, config_root, nested=False)
+    pyproject = config_root / "pyproject.toml"
+    if is_existing_non_dir(pyproject):
+        return _parse_settings_from_toml(pyproject, config_root, nested=True)
+    return ProjectSettings()
+
+
+def load_dotenv_setting(config_root: Path) -> bool | str:
+    """Read optional dotenv setting from <root>/.yamtype or <root>/pyproject.toml."""
+    return load_project_settings(config_root).dotenv
 
 
 def resolve_dotenv_path(config_root: Path, dotenv_setting: bool | str) -> Path | None:
     """Return the .env file path to consult, or None if disabled."""
     env_flag = parse_dotenv_env_flag()
-    if env_flag is False:
+    if env_flag is False or (env_flag is None and dotenv_setting is False):
         return None
-    if env_flag is True:
-        if isinstance(dotenv_setting, str):
-            if "\x00" in dotenv_setting:
-                _raise_e006("Invalid .env path: contains null byte")
-            p = Path(dotenv_setting)
-            candidate = p if p.is_absolute() else (config_root / p)
-        else:
-            candidate = config_root / ".env"
-    elif dotenv_setting is False:
-        return None
-    elif dotenv_setting is True:
-        candidate = config_root / ".env"
-    else:
-        if "\x00" in dotenv_setting:
-            _raise_e006("Invalid .env path: contains null byte")
-        p = Path(dotenv_setting)
-        candidate = p if p.is_absolute() else (config_root / p)
+    if isinstance(dotenv_setting, str):
+        return _resolve_dotenv_candidate(config_root, dotenv_setting)
+    candidate = config_root / ".env"
     _validate_dotenv_target(config_root, candidate)
     return candidate
 

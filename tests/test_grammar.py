@@ -230,6 +230,13 @@ def test_invalid_tags_rejected(bad_tag: str) -> None:
         parse_tag(bad_tag)
 
 
+def test_unknown_numeric_bound_parameter_message() -> None:
+    with pytest.raises(TagParseError, match="Unknown bound parameter 'foo' on '!int'"):
+        parse_tag("!int(foo=notanumber)")
+    with pytest.raises(TagParseError, match="Unknown bound parameter 'bar' on '!float'"):
+        parse_tag("!float(bar=notanumber)")
+
+
 def test_diagnostic_formatting_and_to_dict() -> None:
     from yamtype._grammar import Diagnostic, YamtypeError
 

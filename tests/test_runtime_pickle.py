@@ -37,7 +37,7 @@ opened = []
 def hook(event, args):
     if event == "open":
         path = str(args[0])
-        if any(name in path for name in ("config.yaml", ".env", ".yamtype", "pyproject.toml")):
+        if any(name in path for name in (".yaml", ".yml", ".env", ".yamtype", "pyproject.toml")):
             opened.append(path)
 
 sys.addaudithook(hook)
@@ -64,7 +64,7 @@ def test_lazy_env_immutability_iteration_and_check(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     (tmp_path / "config.yaml").write_text(
-        """
+        """!yamtype
 model:
   name: !str resnet
   threshold: !float(0.0;1.0) 0.75
@@ -140,7 +140,8 @@ def test_chdir_safe_caching(tmp_path: Path) -> None:
     other = tmp_path / "other"
     proj.mkdir()
     other.mkdir()
-    (proj / "config.yaml").write_text("model:\n  lr: !float 0.01\n", encoding="utf-8")
+    (proj / "pyproject.toml").write_text('[project]\nname = "demo"\n', encoding="utf-8")
+    (proj / "config.yaml").write_text("!yamtype\nmodel:\n  lr: !float 0.01\n", encoding="utf-8")
 
     script = f"""
 import os
@@ -175,7 +176,7 @@ def test_check_before_first_access_chdir_safe_and_no_double_parse(tmp_path: Path
     proj.mkdir()
     other.mkdir()
     (proj / "config.yaml").write_text(
-        """
+        """!yamtype
 model:
   lr: !float(0.0;1.0) 0.01
 weights: !dict(str;int)
@@ -219,7 +220,8 @@ import yamtype as yp
 from yamtype._runtime import _FrozenDict
 
 yp.check()
-assert opens == 1, f"Expected 1 config.yaml open on yp.check(), got {{opens}}"
+opens_after_first_check = opens
+assert opens_after_first_check >= 1, f"Expected config.yaml open on yp.check(), got {{opens}}"
 
 os.chdir({str(other)!r})
 assert yp.model.lr == 0.01
@@ -230,11 +232,15 @@ assert yp.nested_list[0]["a"] == 10
 assert "<$STARTUP_API_KEY>" in repr(yp.secrets)
 assert "from-dotenv-secret" not in repr(yp.secrets)
 assert yp.secrets.api_key == "from-dotenv-secret"
-assert opens == 1, f"Expected no re-parse after yp.check(), got {{opens}} opens"
+assert opens == opens_after_first_check, (
+    f"Expected no re-parse after yp.check(), got {{opens}} vs {{opens_after_first_check}}"
+)
 
 # Repeated yp.check() still re-validates disk & env
 yp.check()
-assert opens == 2, f"Expected repeated yp.check() to re-read config.yaml, got {{opens}}"
+assert opens > opens_after_first_check, (
+    f"Expected repeated yp.check() to re-read config.yaml, got {{opens}}"
+)
 """
     for root_val in (None, "."):
         env = dict(os.environ)
@@ -287,9 +293,10 @@ assert yp.secrets.api_key == "from-dotenv-secret"
     #    and repeated yp.check() detects later env deletion or invalid config on disk.
     proj2 = tmp_path / "proj2"
     proj2.mkdir()
+    (proj2 / ".yamtype").write_text("", encoding="utf-8")
     cfg2 = proj2 / "config.yaml"
     cfg2.write_text(
-        "model:\n  lr: !float 0.1\nsecrets:\n  tok: !env(str) REQ_TOK\n",
+        "!yamtype\nmodel:\n  lr: !float 0.1\nsecrets:\n  tok: !env(str) REQ_TOK\n",
         encoding="utf-8",
     )
     script_revalidate = f"""
@@ -330,7 +337,7 @@ except YamtypeError as exc:
     assert exc.diagnostics[0].code == "E005"
 
 # Repeated yp.check() detects corrupted config.yaml on disk
-Path({str(cfg2)!r}).write_text("model:\\n  lr: !float not_a_float\\n", encoding="utf-8")
+Path({str(cfg2)!r}).write_text("!yamtype\\nmodel:\\n  lr: !float not_a_float\\n", encoding="utf-8")
 try:
     yp.check(strict_env=False)
     raise AssertionError("Expected repeated yp.check() to catch disk error")
@@ -359,7 +366,7 @@ def test_nested_containers_recursive_frozen_dict_and_pickle(
         proj = tmp_path / f"nested_{via_check}"
         proj.mkdir()
         (proj / "config.yaml").write_text(
-            """
+            """!yamtype
 records: !list(dict(str;int))
   - a: 1
     b: 2
@@ -432,7 +439,7 @@ def test_secret_safety_repr_pickle_deepcopy_and_subprocess_unpickle(
     other_cwd.mkdir()
 
     (proj / "config.yaml").write_text(
-        """
+        """!yamtype
 secrets:
   api_key: !env(str) MY_API_KEY
   bad_port: !env(int(1;65535)) BAD_PORT_VAR
@@ -525,7 +532,7 @@ def test_multiprocessing_workers_inherit_root_and_unpickle(
         pytest.skip(f"Start method {start_method!r} unavailable on this platform")
 
     (tmp_path / "config.yaml").write_text(
-        """
+        """!yamtype
 model:
   lr: !float 0.0025
 secrets:
@@ -555,7 +562,7 @@ def test_runtime_collision_keys_and_top_level_leaves(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     (tmp_path / "config.yaml").write_text(
-        """
+        """!yamtype
 annotations:
   float: !float 1.25
   items: !int 10
@@ -597,7 +604,7 @@ def test_concurrent_first_load_and_env_resolution(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     (tmp_path / "config.yaml").write_text(
-        "model:\n  lr: !float 0.05\n  workers: !env(int(1;64)) CONC_WORKERS\n",
+        "!yamtype\nmodel:\n  lr: !float 0.05\n  workers: !env(int(1;64)) CONC_WORKERS\n",
         encoding="utf-8",
     )
     monkeypatch.setenv("YAMTYPE_ROOT", str(tmp_path))
@@ -636,7 +643,7 @@ def test_concurrent_cold_check_and_attribute_access_with_chdir(tmp_path: Path) -
     proj.mkdir()
     other.mkdir()
     (proj / "config.yaml").write_text(
-        """
+        """!yamtype
 model:
   lr: !float(0.0;1.0) 0.05
   workers: !env(int(1;64)) CONC_CHECK_WORKERS
@@ -711,7 +718,7 @@ def test_frozen_dict_and_node_full_protocol(
     from yamtype._runtime import _EnvCell
 
     (tmp_path / "config.yaml").write_text(
-        """
+        """!yamtype
 weights: !dict(str;int)
   a: 1
   b: 2
@@ -749,6 +756,8 @@ sec2:
 
     # _FrozenDict holding _EnvCell redacts repr, pickles safely, and resolves lazily
     assert "_has_resolved" not in _EnvCell.__slots__
+    assert "_resolved_gen" not in _EnvCell.__slots__
+    assert "_cache" in _EnvCell.__slots__
     secret = "DICT_CELL_SECRET_12345"
     monkeypatch.setenv("DICT_SECRET_VAR", secret)
     cell = _EnvCell("DICT_SECRET_VAR", EnvSpec(inner=StrSpec()), str(tmp_path), True)
@@ -757,7 +766,7 @@ sec2:
     with pytest.raises(AttributeError):
         del cell.x  # type: ignore[attr-defined]
 
-    # Nullable _EnvCell caches None cleanly via _UNSET sentinel (does not re-read once resolved)
+    # Nullable _EnvCell caches (gen, None) cleanly in _cache (does not re-read once resolved)
     monkeypatch.delenv("NULLABLE_CELL_VAR", raising=False)
     null_cell = _EnvCell(
         "NULLABLE_CELL_VAR", EnvSpec(inner=StrSpec(), nullable=True), str(tmp_path), True
@@ -815,7 +824,7 @@ def test_yamtype_error_pickling_and_multiprocessing_worker_error(
         assert str(restored) == str(err)
 
     (tmp_path / "config.yaml").write_text(
-        "secrets:\n  api_key: !env(str) UNSET_MP_ERR_KEY\n",
+        "!yamtype\nsecrets:\n  api_key: !env(str) UNSET_MP_ERR_KEY\n",
         encoding="utf-8",
     )
     monkeypatch.setenv("YAMTYPE_ROOT", str(tmp_path))
@@ -827,3 +836,95 @@ def test_yamtype_error_pickling_and_multiprocessing_worker_error(
         pool.apply(_mp_raise_missing_secret)
     assert exc_info.value.diagnostics[0].code == "E005"
     assert exc_info.value.diagnostics[0].value == "<$UNSET_MP_ERR_KEY>"
+
+
+def test_multifile_runtime_flat_namespaced_overlay_and_pickle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "src" / "pricing").mkdir(parents=True)
+    (tmp_path / "config.yaml").write_text(
+        "!yamtype\nbogof: !bool true\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "src" / "pricing" / "my-promos.yaml").write_text(
+        "!yamtype(promos)\nmax_discount: !float(0.0;0.75) 0.40\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "src" / "pricing" / "my-promos.prod.yaml").write_text(
+        "max_discount: 0.20\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("YAMTYPE_ROOT", str(tmp_path))
+    monkeypatch.delenv("YAMTYPE_ENV", raising=False)
+    yp.check()
+    assert yp.bogof is True  # type: ignore[attr-defined]
+    assert yp.promos.max_discount == 0.40  # type: ignore[attr-defined]
+    assert pickle.loads(pickle.dumps(yp.promos)) == yp.promos  # type: ignore[attr-defined]
+
+    monkeypatch.setenv("YAMTYPE_ENV", "prod")
+    yp.check()
+    assert yp.bogof is True  # type: ignore[attr-defined]
+    assert yp.promos.max_discount == 0.20  # type: ignore[attr-defined]
+
+
+def test_post_fork_multithreaded_detached_env_cell_atomic_invalidation(tmp_path: Path) -> None:
+    if not hasattr(os, "fork"):
+        pytest.skip("os.fork unavailable on this platform")
+
+    (tmp_path / "config.yaml").write_text(
+        "!yamtype\nsecrets:\n  tok: !env(str) ATOMIC_FORK_SECRET\n",
+        encoding="utf-8",
+    )
+    script = f"""
+import os
+import signal
+import sys
+import threading
+import yamtype as yp
+
+os.environ["YAMTYPE_ROOT"] = {str(tmp_path)!r}
+os.environ.pop("YAMTYPE_ENV", None)
+os.environ["ATOMIC_FORK_SECRET"] = "parent-secret"
+
+detached = yp.secrets
+assert detached.tok == "parent-secret"
+
+pid = os.fork()
+if pid == 0:
+    try:
+        signal.alarm(5)
+        os.environ["ATOMIC_FORK_SECRET"] = "child-secret"
+        barrier = threading.Barrier(12)
+        seen = []
+        lock = threading.Lock()
+
+        def reader():
+            barrier.wait()
+            val = detached.tok
+            with lock:
+                seen.append(val)
+
+        threads = [threading.Thread(target=reader) for _ in range(12)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert seen == ["child-secret"] * 12, f"Observed stale secret: {{seen!r}}"
+        os._exit(0)
+    except BaseException as exc:
+        sys.stderr.write(f"child failed: {{exc!r}}\\n")
+        os._exit(1)
+else:
+    _, status = os.waitpid(pid, 0)
+    assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0
+    assert detached.tok == "parent-secret"
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr

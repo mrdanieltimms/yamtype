@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from yamtype._env import load_dotenv_setting, parse_dotenv
+from yamtype._env import ProjectSettings, load_dotenv_setting, load_project_settings, parse_dotenv
 from yamtype._grammar import YamtypeError
 from yamtype._loader import check_project, load_config_ir
 from yamtype._validator import resolve_env_value
@@ -16,7 +16,8 @@ from yamtype._validator import resolve_env_value
 
 def _write_cfg(root: Path, text: str) -> Path:
     cfg = root / "config.yaml"
-    cfg.write_text(text, encoding="utf-8")
+    body = text if text.lstrip().startswith("!yamtype") else f"!yamtype\n{text}"
+    cfg.write_text(body, encoding="utf-8")
     return cfg
 
 
@@ -576,3 +577,50 @@ def test_env_invalid_var_names_and_bad_defaults_rejected(tmp_path: Path) -> None
         _write_cfg(tmp_path, case + "\n")
         res = check_project(root_env=str(tmp_path), env_name=None)
         assert [d.code for d in res.diagnostics] == ["E002"], f"Failed on {case!r}"
+
+
+def test_project_settings_exclude_parsing_and_validation(tmp_path: Path) -> None:
+    # Default settings
+    assert load_project_settings(tmp_path) == ProjectSettings(dotenv=False, exclude=())
+
+    # [tool.yamtype] in pyproject.toml
+    (tmp_path / "pyproject.toml").write_text(
+        "[tool.yamtype]\n"
+        "dotenv = true\n"
+        'exclude = ["archive/", "./fixtures", "a\\\\b", "archive"]\n',
+        encoding="utf-8",
+    )
+    settings = load_project_settings(tmp_path)
+    assert settings == ProjectSettings(dotenv=True, exclude=("archive", "fixtures", "a/b"))
+
+    # .yamtype takes precedence over pyproject.toml
+    (tmp_path / ".yamtype").write_text('exclude = ["legacy"]\n', encoding="utf-8")
+    assert load_project_settings(tmp_path) == ProjectSettings(dotenv=False, exclude=("legacy",))
+
+    # Invalid exclude settings rejected with E006
+    bad_toml_cases = [
+        'exclude = "archive"\n',
+        "exclude = [123]\n",
+        'exclude = [""]\n',
+        'exclude = ["   "]\n',
+        'exclude = ["."]\n',
+        'exclude = ["./"]\n',
+        'exclude = ["/etc/passwd"]\n',
+        'exclude = ["../outside"]\n',
+        'exclude = ["sub/../../outside"]\n',
+        'exclude = ["C:\\\\archive"]\n',
+        'exclude = ["C:archive"]\n',
+        'exclude = ["bad\\u0000path"]\n',
+    ]
+    for bad_toml in bad_toml_cases:
+        (tmp_path / ".yamtype").write_text(bad_toml, encoding="utf-8")
+        with pytest.raises(YamtypeError) as exc_info:
+            load_project_settings(tmp_path)
+        assert exc_info.value.diagnostics[0].code == "E006", f"Failed on {bad_toml!r}"
+
+    # Direct resolve_dotenv_path rejects blank string setting with E006
+    from yamtype._env import resolve_dotenv_path
+
+    with pytest.raises(YamtypeError) as exc_blank_dotenv:
+        resolve_dotenv_path(tmp_path, "   ")
+    assert exc_blank_dotenv.value.diagnostics[0].code == "E006"

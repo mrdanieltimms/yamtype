@@ -1,13 +1,11 @@
 <p align="center">
-  <img src="https://raw.githubusercontent.com/mrdanieltimms/yamtype/main/assets/banner.png" alt="yamtype — typed YAML for Python" width="100%">
+  <img src="https://raw.githubusercontent.com/mrdanieltimms/yamtype/main/assets/banner.svg" alt="yamtype - typed YAML for Python" width="100%">
 </p>
 
 [![CI](https://github.com/mrdanieltimms/yamtype/actions/workflows/ci.yml/badge.svg)](https://github.com/mrdanieltimms/yamtype/actions/workflows/ci.yml)
-[![codecov](https://codecov.io/gh/mrdanieltimms/yamtype/graph/badge.svg)](https://codecov.io/gh/mrdanieltimms/yamtype)
 [![PyPI version](https://img.shields.io/pypi/v/yamtype.svg)](https://pypi.org/project/yamtype/)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
 [![Typed: PEP 561](https://img.shields.io/badge/typed-pyright%20%7C%20mypy%20%7C%20ty-blue.svg)](https://typing.python.org/en/latest/spec/distributing.html)
-[![Ruff](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)](https://github.com/astral-sh/ruff)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
 [**Quickstart**](#quickstart) | [**Install guide**](#1-install) | [**Documentation**](#supported-tags) | [**Security**](#security--production-deployment) | [**Contributing**](CONTRIBUTING.md)
@@ -28,9 +26,18 @@ uv add yamtype
 pip install yamtype
 ```
 
-### 2. Create `config.yaml` at your project root
+### 2. Tag any YAML file with `!yamtype`
+
+`yamtype` discovers `*.yaml` and `*.yml` files across your project that opt in with a root `!yamtype` header. Normal YAML files (CI workflows, Docker Compose, Helm, dbt) are ignored automatically.
+
+* **Bare `!yamtype`** merges the file's top-level keys directly onto `yp.*`.
+* **`!yamtype(<name>)`** mounts the file's keys under `yp.<name>.*` (no extra indentation, and filenames never affect your Python imports).
+
+**Flat root mount (`config.yaml` → `yp.model.*`, `yp.priors.*`, `yp.secrets.*`):**
 
 ```yaml
+!yamtype
+
 # Model hyperparameters
 model:
   # Model family identifier
@@ -53,6 +60,16 @@ secrets:
   api_key: !env(str) API_KEY
 ```
 
+**Namespaced file anywhere in your repo (`src/pricing/promos.yaml` → `yp.promos.*`):**
+
+```yaml
+# Promotion rules
+!yamtype(promos)
+
+bogof: !bool true
+max_discount: !float(0.0;0.75) 0.40
+```
+
 ### 3. Validate and sync type stubs
 
 ```bash
@@ -60,17 +77,20 @@ uv run yamtype check
 uv run yamtype sync
 ```
 
+Generated `__init__.pyi` stubs include exact source locations (`relative/path/to/file.yaml:<line>`) alongside your YAML `#` comments on every field and section.
+
 ### 4. Import and use with full static typing
 
 ```python
 import yamtype as yp
 
-# Eagerly validate config.yaml, active overlay, and all required !env vars at startup
+# Eagerly validate discovered !yamtype files, active overlays, and required !env vars at startup
 yp.check()
 
 # Typed dot-access, indexing, iteration, and dict() conversion
 lr: float = yp.model.threshold
 threshold: float = yp.model["threshold"]
+max_discount: float = yp.promos.max_discount
 priors: dict[str, float] = dict(yp.priors)
 
 for name, value in yp.priors:
@@ -101,18 +121,23 @@ YAML 1.2 tags forbid whitespace and flow indicators (`, [ ] { }`). Tag parameter
 | `!env` | Optional inner type & `default=X` | Inner type (default `str`) | Inner type | Scalar is the env var name (`!env(int(1;64);default=4) MAX_WORKERS`). `default=` is percent-decoded (`%20` → space); malformed `%` escapes fail with `E003`. |
 | `<tag>?` | Trailing `?` with no space | `T \| None` | `T \| None` | Accepts plain unquoted `null` or `~` (or unset env var for `!env(...)?`). |
 
-### Strict YAML & Key Rules
+### Multi-File Header, Strict YAML & Key Rules
 
-* **Every leaf value must be tagged (`E001`).** Untagged mappings are config sections; the document root must be an untagged YAML mapping (`E006`).
+* **Opt-in `!yamtype` header (leading `#` comments and `---` allowed):**
+  * Bare `!yamtype` merges the file's top-level keys directly onto `yp.*`.
+  * `!yamtype(<name>)` mounts the file's keys under `yp.<name>.*` (`<name>` must satisfy the same `E004` identifier rules as a top-level key; malformed arguments fail with `E003`).
+  * Namespaces are never inferred from filenames—renaming `promos.yaml` to `my-promos-v2.yaml` never breaks Python imports.
+* **Cross-file collision safety (`E013`):** If two discovered files claim the same top-level key or namespace (e.g., two `!yamtype(promos)` files, or a bare `!yamtype` file defining `promos:` alongside a `!yamtype(promos)` file), loading fails fast citing both relative file paths.
+* **Every leaf value must be tagged (`E001`).** Untagged mappings are config sections; each `!yamtype` document root must be a YAML mapping (`E006`).
 * **Strict nulls (`E002`):** Only plain, unquoted `null` or `~` evaluates to `None`. Quoted `"null"` / `"~"` are literal strings. Empty/blank unquoted scalars (e.g. `foo: !str?` followed by newline) are always rejected.
 * **Duplicate keys (`E009`)** and **YAML aliases (`*ref`) / merge keys (`<<`) (`E011`)** are rejected.
-* **Strict section key names (`E004`):** Keys must be valid non-keyword Python identifiers, must not start with `_`, must not be named `keys` (preserves `dict(yp.section)`), and must not be named `check` at the top level.
+* **Strict section key & mount names (`E004`):** Identifiers must be NFKC-normalized, valid non-keyword Python identifiers, must not start with `_`, must not be named `keys` (preserves `dict(yp.section)`), and must not be named `check` at the top level.
 
 ---
 
 ## Untagged Environment Overlays (`YAMTYPE_ENV`)
 
-Define environment-specific overrides in sibling files named `config.<env>.yaml` next to `config.yaml`:
+For any discovered base file `<dir>/<stem>.<ext>` (`.yaml` or `.yml`), define environment-specific overrides in a sibling untagged file `<dir>/<stem>.<env>.yaml` (or `.yml`) **without** a `!yamtype` header:
 
 ```yaml
 # config.prod.yaml (plain untagged YAML only)
@@ -125,29 +150,40 @@ secrets:
   workers: 16  # overrides !env directly with a literal value
 ```
 
-Activate an overlay with `YAMTYPE_ENV`:
+```yaml
+# src/pricing/promos.prod.yaml (sibling overlay for src/pricing/promos.yaml)
+bogof: false
+max_discount: 0.25
+```
+
+Activate an overlay environment with `YAMTYPE_ENV`:
 
 ```bash
 YAMTYPE_ENV=prod python app.py
 ```
 
+* Partial overlays are supported across multi-file projects: only the files that need overrides require a sibling `.<env>.yaml`/`.yml` file.
 * Nested untagged mapping sections merge recursively.
 * Tagged leaves—including `!list(...)` and `!dict(...)`—**replace the base leaf whole**.
 * Overriding an `!env` key in an overlay provides the **literal value directly** (validated against the inner tag), not a replacement env var name.
-* Overlays must be untagged (`E008`) and may only reference keys defined in `config.yaml` (`E010`).
-* If `YAMTYPE_ENV` is set and `config.<env>.yaml` does not exist, loading fails loudly with `E012`.
-* `yamtype check` validates **all** sibling `config.*.yaml` files regardless of whether `YAMTYPE_ENV` is set.
+* Overlays must be untagged (`E008`) and may only reference keys defined in their base file (`E010`).
+* If `YAMTYPE_ENV` is set and matches **zero** overlay files across all discovered `!yamtype` files, loading fails loudly with `E012`.
+* Sibling files that carry their own `!yamtype` header (e.g., `app.worker.yaml` tagged `!yamtype(worker)` next to `app.yaml`) are treated as independent base files—never as overlays.
+* `yamtype check` validates **all** discovered `!yamtype` base files and **all** untagged sibling `<dir>/<stem>.*.<ext>` overlays regardless of whether `YAMTYPE_ENV` is set.
 
 ---
 
-## Config Root, `.env`, and Zero-Leak Secrets
+## Project Root, Settings, `.env`, and Zero-Leak Secrets
 
-### Root Resolution
+### Root Resolution & File Scanning
 
-1. If `YAMTYPE_ROOT` is set, `yamtype` uses `Path(YAMTYPE_ROOT).resolve()` and requires `config.yaml` there. Setting `YAMTYPE_ROOT=""` fails closed (`FileNotFoundError`) instead of walking upward from CWD.
-2. Otherwise, `yamtype` walks upward from `Path.cwd()` to the nearest ancestor containing `config.yaml` (never scanning subdirectories or `/`).
-3. Root resolution is cached on `(os.environ.get("YAMTYPE_ROOT"), os.environ.get("YAMTYPE_ENV"))`, so calling `os.chdir()` after initial load keeps working and tests can switch fixtures via `monkeypatch.setenv("YAMTYPE_ROOT", ...)` without any reset API.
-4. All loaded files (`config.yaml`, overlays, `.yamtype`, `pyproject.toml`, `.env`, and custom `dotenv` paths) must resolve inside `config_root` as regular files (supporting internal Kubernetes `..data` symlinks while rejecting escaping symlinks and path traversal with `E006` / `E012`).
+1. If `YAMTYPE_ROOT` is set, `yamtype` uses `Path(YAMTYPE_ROOT).resolve()` and requires it to exist as a non-root directory (refusing filesystem root `/`). Setting `YAMTYPE_ROOT=""` fails closed (`FileNotFoundError`) instead of walking upward from CWD.
+2. Otherwise, `yamtype` walks upward from `Path.cwd()` to the nearest ancestor containing `.yamtype` or `pyproject.toml` (never scanning filesystem root `/`).
+3. `yamtype` recursively scans `<root>` for `*.yaml` and `*.yml` files sorted deterministically by POSIX relative path, using a fast leading-line pre-filter that skips any file whose first non-empty, non-`#` comment, non-`---` line does not start with `!yamtype`.
+4. Built-in directories are always pruned: `.git`, `.venv`, `venv`, `node_modules`, `__pycache__`, `.mypy_cache`, `.pytest_cache`, `.ruff_cache`, `build`, `dist`, `.tox`, `.nox`. Add extra relative paths via `exclude` in `<root>/.yamtype` (TOML) or `[tool.yamtype]` in `<root>/pyproject.toml`.
+5. Relative `!path` values in any discovered file always resolve against `<root>` (the project root).
+6. Root resolution is cached on `(os.environ.get("YAMTYPE_ROOT"), os.environ.get("YAMTYPE_ENV"))`, so calling `os.chdir()` after initial load keeps working and tests can switch fixtures via `monkeypatch.setenv("YAMTYPE_ROOT", ...)` without any reset API.
+7. All loaded files (`!yamtype` configs, overlays, `.yamtype`, `pyproject.toml`, `.env`, and custom `dotenv` paths) must resolve inside `<root>` as regular files (supporting internal Kubernetes `..data` symlinks while ignoring/rejecting escaping symlinks and path traversal).
 
 ### `.env` Precedence & Settings (Opt-In by Default)
 
@@ -155,11 +191,12 @@ YAMTYPE_ENV=prod python app.py
 
 To prevent stray `.env` files from ever being loaded accidentally in Docker, Kubernetes, Airflow, AWS, or GCP deployments, **`.env` loading is disabled by default (`dotenv = false`)**. When enabled, `yamtype`'s built-in `.env` parser never mutates `os.environ`, reads `.env` lazily only when a `!env` variable is absent from `os.environ`, supports multiline single/double-quoted PEM keys and JSON, and silently ignores a missing `.env` file.
 
-Opt in for local development via `YAMTYPE_DOTENV=1` (or `true`/`yes`/`on`), or in `<root>/.yamtype` (TOML) / `[tool.yamtype]` in `<root>/pyproject.toml`:
+Opt in for local development via `YAMTYPE_DOTENV=1` (or `true`/`yes`/`on`), or configure settings in `<root>/.yamtype` (TOML, takes precedence) or `[tool.yamtype]` in `<root>/pyproject.toml`:
 
 ```toml
 [tool.yamtype]
 dotenv = false  # default: false | true | ".env.local" (overridden by YAMTYPE_DOTENV)
+exclude = ["archive", "fixtures"]
 ```
 
 `YAMTYPE_DOTENV` is parsed strictly (case-insensitive `0`/`false`/`no`/`off` always disables `.env`; `1`/`true`/`yes`/`on` enables `.env` locally; empty or unrecognized values fail closed with `E006`). Likewise, `YAMTYPE_ENV=""` fails closed with `E012`.
@@ -177,7 +214,7 @@ dotenv = false  # default: false | true | ".env.local" (overridden by YAMTYPE_DO
 ### Schema Hygiene
 
 * **Use `!env(str(min=1))` for required secrets** so an empty environment variable (`API_KEY=""`) fails validation with `E002` instead of silently passing as an empty string.
-* **Never store secrets as literal overrides in `config.<env>.yaml`.** Overlays are plain YAML files typically tracked in Git, and literal overlay values are not redacted in diagnostics or `repr()`. Keep secrets in `!env(...)` bindings injected by your runtime secret manager.
+* **Never store secrets as literal overrides in `*.<env>.yaml` overlays.** Overlays are plain YAML files typically tracked in Git, and literal overlay values are not redacted in diagnostics or `repr()`. Keep secrets in `!env(...)` bindings injected by your runtime secret manager.
 
 ### Docker & Containers
 
@@ -187,16 +224,17 @@ dotenv = false  # default: false | true | ".env.local" (overridden by YAMTYPE_DO
 
 ### Apache Airflow (MWAA / Cloud Composer / Self-Hosted)
 
+* **Colocate `!yamtype(<dag_or_domain>)` files next to your pipelines** (e.g., `dags/pricing/promos.yaml` with `!yamtype(promos)` and `dags/etl/ingest.yaml` with `!yamtype(ingest)`), and use `exclude` in `.yamtype` / `pyproject.toml` if your DAG repo holds archived or fixture YAML directories. Untagged Airflow/Helm/CI YAML files in the same bucket are skipped automatically.
 * **Never place `.env` files in S3/GCS DAG buckets** (DAG storage is often readable across tasks and teams). Set `YAMTYPE_DOTENV=0` in Airflow worker environments and inject secrets via Airflow Connections/Secrets Backend or environment variables.
-* **Keep `import yamtype as yp` at DAG top level and validate inside tasks:** `import yamtype` does zero I/O and `!env` resolves lazily, keeping scheduler DAG parsing green without worker secrets. Call `yp.check(strict_env=True)` inside task execution to fail fast when required secrets are missing.
+* **Keep `import yamtype as yp` at DAG top level and validate inside tasks:** `import yamtype` does zero filesystem scanning or I/O, and `!env` resolves lazily, keeping scheduler DAG parsing green without worker secrets. Call `yp.check(strict_env=True)` inside task execution to fail fast when required secrets are missing.
 * **Never pass resolved secrets or `dict(yp.secrets)` into XCom or `op_kwargs`.** `dict(yp.secrets)` iterates and resolves every `!env` binding, and XCom persists plaintext values in the Airflow metadata database. Resolve `yp.secrets.<key>` directly inside the task body instead.
 * **Register resolved secrets with `SecretsMasker`:** Once accessed, `yp.secrets.api_key` is a normal Python `str`. Call `airflow.utils.log.secrets_masker.mask_secret(yp.secrets.api_key)` before passing secrets to libraries that may log arguments.
-* **Set explicit `YAMTYPE_ROOT` in shared workers** (and multi-DAG environments) so tasks never resolve an unintended ancestor `config.yaml`. `yamtype` registers POSIX `os.register_at_fork` hooks to reset internal locks, clear cached config, and invalidate cached `!env` cells (even on section references saved before `fork()`) in forked children (safe for Celery prefork and Gunicorn workers).
+* **Set explicit `YAMTYPE_ROOT` in shared workers** (and multi-DAG environments) so multi-file discovery is strictly scoped to the intended project directory instead of walking upward to an ancestor `pyproject.toml` or `.yamtype`. `yamtype` registers POSIX `os.register_at_fork` hooks to reset internal locks, clear cached config, and invalidate cached `!env` cells (even on section references saved before `fork()`) in forked children (safe for Celery prefork and Gunicorn workers).
 
 ### AWS (EKS / IRSA, ECS, Lambda)
 
 * Prefer IAM Roles for Service Accounts (IRSA), ECS task roles / Secrets Manager env injection, or Lambda environment variables with `YAMTYPE_DOTENV=0`.
-* Always set explicit `YAMTYPE_ROOT` (e.g., `/var/task` in Lambda or `/app` in ECS) so upward directory walks cannot pick up an untrusted `config.yaml` placed in `/tmp` or a shared parent directory.
+* Always set explicit `YAMTYPE_ROOT` (e.g., `/var/task` in Lambda or `/app` in ECS) so upward directory walks cannot pick up an untrusted `.yamtype` or `pyproject.toml` in `/tmp` or a shared parent directory.
 
 ### GCP (Workload Identity Federation, Cloud Run, Cloud Composer)
 
@@ -205,7 +243,7 @@ dotenv = false  # default: false | true | ".env.local" (overridden by YAMTYPE_DO
 
 ### Kubernetes
 
-* Mount ConfigMaps and Secrets inside `config_root`. `yamtype` supports Kubernetes `..data` internal symlinks for `config.yaml`, overlays, and `.env` while rejecting any symlink escaping `config_root`.
+* Mount ConfigMaps and Secrets inside `YAMTYPE_ROOT`. `yamtype` supports Kubernetes `..data` internal symlinks (automatically pruning kubelet's `..*` snapshot directories during scanning) while rejecting any symlink escaping `YAMTYPE_ROOT`.
 * **ConfigMap / Secret rotation vs. process-lifetime cache:** `yamtype` caches the loaded config tree and resolved `!env` values per `(YAMTYPE_ROOT, YAMTYPE_ENV)` for the lifetime of the process (resetting only in forked children). Atomic `..data` rotations take effect on new processes / pod rollouts—trigger a rolling restart (e.g., via Reloader or config-hash pod annotations) when rotating mounted configs or secrets.
 
 ---
@@ -263,10 +301,11 @@ uv run yamtype sync --check
 | Command | Purpose | Flags |
 | --- | --- | --- |
 | `yamtype --version` | Print installed version | — |
-| `yamtype check` | Validate `config.yaml` and all sibling `config.*.yaml` overlays | `--strict-env`, `--json` |
+| `yamtype check` | Validate all discovered `!yamtype` files and untagged sibling overlays | `--strict-env`, `--json` |
 | `yamtype sync` | Write colocated `site-packages/yamtype/__init__.pyi` | `--check`, `--out <path>` |
+| `yamtype tree` | Print every resolved `yp.*` key, `!tag`, secret-safe value (`<$VAR_NAME>`), and `file:line` | `--env <name>`, `--json` |
 
-**Exit codes:** `0` = success, `1` = validation/config error or stale stub, `2` = CLI usage error, missing `config.yaml`, or mismatched `VIRTUAL_ENV`.
+**Exit codes:** `0` = success, `1` = validation/config error or stale stub, `2` = CLI usage error, missing project root / zero `!yamtype` files, or mismatched `VIRTUAL_ENV`.
 
 ### Diagnostic Codes
 
@@ -274,16 +313,39 @@ uv run yamtype sync --check
 | --- | --- |
 | `E001` | Untagged leaf value |
 | `E002` | Value fails type, strict-null, or bound constraint (`!env` redacted to `<$VAR_NAME>`) |
-| `E003` | Invalid `!tag` syntax, unknown tag, or malformed `%` escape in `default=` |
-| `E004` | Invalid Python identifier, leading `_`, `keys`, or top-level `check` |
+| `E003` | Invalid `!tag` syntax, malformed `!yamtype(...)` header, unknown tag, or malformed `%` escape in `default=` |
+| `E004` | Invalid Python identifier, leading `_`, `keys`, or top-level `check` (key or `!yamtype(<name>)` mount) |
 | `E005` | Missing required `!env` variable |
-| `E006` | Malformed YAML syntax or non-mapping document root |
+| `E006` | Malformed YAML/TOML syntax, non-mapping document root, invalid settings, or file containment/size error |
 | `E007` | Missing or stale `.pyi` stub (`yamtype sync --check`) |
 | `E008` | `!tag` found inside an untagged overlay file |
 | `E009` | Duplicate key in YAML mapping |
-| `E010` | Unknown key in overlay file (not defined in `config.yaml`) |
+| `E010` | Unknown key in overlay file (not defined in its base `!yamtype` file) |
 | `E011` | Unsupported YAML alias (`*`) or merge key (`<<`) |
-| `E012` | `YAMTYPE_ENV` set but matching `config.<env>.yaml` does not exist |
+| `E012` | `YAMTYPE_ENV` set but matches zero untagged overlay files across all discovered base files |
+| `E013` | Cross-file namespace / top-level key collision or ambiguous `.yaml`+`.yml` overlay pair |
+
+---
+
+## Using with Coding Agents
+
+Paste this block into your project's `AGENTS.md` or `CLAUDE.md` so coding agents inspect, edit, and type-check `yamtype` configs without guessing:
+
+```markdown
+## Configuration (`yamtype`)
+
+- **Inspect config first:** Run `yamtype tree` (or `yamtype tree --json`) instead of grepping YAML files. It lists every `yp.*` key, `!tag`, value, and `file:line` while masking `!env` secrets as `<$VAR_NAME>`.
+- **Use in Python:** Always read config via `import yamtype as yp` (`yp.section.key`); never parse `yamtype` YAML files manually with `yaml` or `ruamel`. Quote section type annotations in function signatures: `def fit(cfg: "yp._Model") -> None:`.
+- **File headers:** Only YAML files whose root node is tagged `!yamtype` (mounted flat onto `yp.*`) or `!yamtype(name)` (mounted under `yp.<name>.*`) are loaded. Filenames never create namespaces.
+- **Tag syntax:** Every leaf value in a base file must have a `!tag`. Tag parameters use **semicolons `;`**, never commas (`,`), and `?` has no leading space:
+  - `!str`, `!str(min=1;max=64)`, `!int(1;100)`, `!float(0.0;1.0)`, `!float(gt=0.0)`, `!bool`
+  - `!enum(a;b;c)`, `!date` (`YYYY-MM-DD`), `!datetime`, `!path`, `!url`
+  - `!list(T;min=1)`, `!dict(K;V)`, `!env(int(1;64);default=4) VAR_NAME` (`default=` uses `%20` for spaces)
+  - Append `?` for nullable values (`!str?`, `!env(str)?`); write explicit `null` or `~`, never a blank value.
+- **Overlays (`<stem>.<env>.yaml`):** Plain untagged YAML only—never put `!tags` in overlays and never add keys missing from the base file.
+- **Forbidden YAML:** No keys starting with `_`, no key named `keys`, no top-level `check`, no duplicate keys, no anchors/aliases (`*`) or merge keys (`<<`).
+- **After any config edit:** Run `yamtype check --json` (fix any reported errors) and then `yamtype sync` to refresh `.pyi` stubs before running `pyright`, `mypy`, or `ty`.
+```
 
 ---
 
