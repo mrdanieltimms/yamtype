@@ -1183,6 +1183,9 @@ def test_reload_chdir_safe_and_typo_recovery_in_subprocess(tmp_path: Path) -> No
     proj.mkdir()
     other.mkdir()
     (proj / "pyproject.toml").write_text('[project]\nname = "demo"\n', encoding="utf-8")
+    # `other` is a valid project too, so a wrong root lookup after chdir would load it silently
+    (other / "pyproject.toml").write_text('[project]\nname = "other"\n', encoding="utf-8")
+    (other / "config.yaml").write_text("!yamtype\nmodel:\n  lr: !float 999\n", encoding="utf-8")
     cfg = proj / "config.yaml"
 
     script = f"""
@@ -1979,6 +1982,11 @@ def test_ipython_pre_run_cell_chdir_safety_slotted_shell_and_error_resilience(
     (proj / "pyproject.toml").write_text('[project]\nname = "nb"\n', encoding="utf-8")
     cfg = proj / "config.yaml"
     cfg.write_text("!yamtype\nmodel:\n  lr: !float(0.0;1.0) 0.1\n", encoding="utf-8")
+    # `other` is a valid project too, so a wrong root lookup loads it silently
+    (other / "pyproject.toml").write_text('[project]\nname = "other"\n', encoding="utf-8")
+    (other / "config.yaml").write_text("!yamtype\nmodel:\n  lr: !float 999\n", encoding="utf-8")
+    (proj / "config.prod.yaml").write_text("model:\n  lr: 0.9\n", encoding="utf-8")
+    (other / "config.prod.yaml").write_text("model:\n  lr: 888\n", encoding="utf-8")
 
     # 1. chdir safety in subprocess with YAMTYPE_ROOT unset (both yp.model.lr and yp.check())
     script = f"""
@@ -2019,6 +2027,11 @@ os.utime(cfg, ns=(st2.st_atime_ns, st2.st_mtime_ns + 2_000_000_000))
 callbacks[0](object())
 yp.check()
 assert yp.model.lr == 0.75
+yp.reload()
+assert yp.model.lr == 0.75
+
+os.environ["YAMTYPE_ENV"] = "prod"
+assert yp.model.lr == 0.9
 """
     env = dict(os.environ)
     env.pop("YAMTYPE_ROOT", None)
@@ -2110,3 +2123,17 @@ assert yp.model.lr == 0.75
     monkeypatch.setitem(sys.modules, "IPython", _make_fake_ipython_module(_BadShell()))
     yp.reload()
     assert yp.model.lr == 0.75  # type: ignore[attr-defined]
+
+
+def test_section_repr_shows_section_name(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (tmp_path / "config.yaml").write_text(
+        "!yamtype\nmodel:\n  lr: !float 0.1\n  opt:\n    name: !str adam\n"
+        "  key: !env(str) REPR_KEY\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("YAMTYPE_ROOT", str(tmp_path))
+    monkeypatch.delenv("YAMTYPE_ENV", raising=False)
+    monkeypatch.setenv("REPR_KEY", "secret-canary")
+    assert yp.model.key == "secret-canary"  # type: ignore[attr-defined]
+    assert repr(yp.model) == "model(lr=0.1, opt=opt(name='adam'), key=<$REPR_KEY>)"  # type: ignore[attr-defined]
+    assert repr(_FrozenNode({"a": 1})) == "config(a=1)"

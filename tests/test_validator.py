@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from yamtype._env import ProjectSettings, load_dotenv_setting, load_project_settings, parse_dotenv
+from yamtype._env import ProjectSettings, load_dotenv_map, load_project_settings
 from yamtype._grammar import YamtypeError
 from yamtype._loader import check_project, load_config_ir
 from yamtype._validator import resolve_env_value
@@ -301,7 +301,8 @@ scores: !dict(enum(us-east-1;eu-west-1);int(ge=0))
 
 
 def test_dotenv_parser_and_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    parsed = parse_dotenv(
+    monkeypatch.delenv("YAMTYPE_DOTENV", raising=False)
+    (tmp_path / ".env").write_text(
         """
 # comment line
 PLAIN=hello world  # trailing comment
@@ -317,8 +318,10 @@ NO_EQUALS_LINE
 =EMPTY_KEY
 DUPLICATE=first
 DUPLICATE=second
-"""
+""",
+        encoding="utf-8",
     )
+    parsed = dict(load_dotenv_map(tmp_path, True))
     assert parsed == {
         "PLAIN": "hello world",
         "EXPORTED": "42",
@@ -332,31 +335,33 @@ DUPLICATE=second
         "DUPLICATE": "second",
     }
     # Unclosed quotes are rejected with redacted E006
+    (tmp_path / ".env").write_text('UNCLOSED="hello world\n', encoding="utf-8")
     with pytest.raises(YamtypeError) as unclosed_exc:
-        parse_dotenv('UNCLOSED="hello world\n')
+        load_dotenv_map(tmp_path, True)
     assert unclosed_exc.value.diagnostics[0].code == "E006"
     assert unclosed_exc.value.__context__ is None
     assert "hello world" not in str(unclosed_exc.value)
+    (tmp_path / ".env").unlink()
     # Never mutates os.environ
     assert "PLAIN" not in os.environ
     assert "EXPORTED" not in os.environ
 
     # Default setting when neither .yamtype nor pyproject.toml exists is False (opt-in)
-    assert load_dotenv_setting(tmp_path) is False
+    assert load_project_settings(tmp_path).dotenv is False
 
     # pyproject.toml without [tool], without [tool.yamtype], and without dotenv default to False
     (tmp_path / "pyproject.toml").write_text('[project]\nname = "demo"\n', encoding="utf-8")
-    assert load_dotenv_setting(tmp_path) is False
+    assert load_project_settings(tmp_path).dotenv is False
     (tmp_path / "pyproject.toml").write_text("[tool.other]\nx = 1\n", encoding="utf-8")
-    assert load_dotenv_setting(tmp_path) is False
+    assert load_project_settings(tmp_path).dotenv is False
     (tmp_path / "pyproject.toml").write_text("[tool.yamtype]\n", encoding="utf-8")
-    assert load_dotenv_setting(tmp_path) is False
+    assert load_project_settings(tmp_path).dotenv is False
 
     # pyproject.toml [tool.yamtype] custom relative & absolute paths, plus invalid type -> E006
     (tmp_path / "pyproject.toml").write_text(
         '[tool.yamtype]\ndotenv = ".env.custom"\n', encoding="utf-8"
     )
-    assert load_dotenv_setting(tmp_path) == ".env.custom"
+    assert load_project_settings(tmp_path).dotenv == ".env.custom"
 
     from yamtype._env import resolve_dotenv_path
 
@@ -368,17 +373,17 @@ DUPLICATE=second
 
     (tmp_path / ".yamtype").write_text("dotenv = 123\n", encoding="utf-8")
     with pytest.raises(YamtypeError) as bad_setting_exc:
-        load_dotenv_setting(tmp_path)
+        load_project_settings(tmp_path)
     assert bad_setting_exc.value.diagnostics[0].code == "E006"
 
     (tmp_path / ".yamtype").write_text('dotenv = "   "\n', encoding="utf-8")
     with pytest.raises(YamtypeError) as blank_setting_exc:
-        load_dotenv_setting(tmp_path)
+        load_project_settings(tmp_path)
     assert blank_setting_exc.value.diagnostics[0].code == "E006"
 
     # .yamtype takes precedence over pyproject.toml
     (tmp_path / ".yamtype").write_text("dotenv = false\n", encoding="utf-8")
-    assert load_dotenv_setting(tmp_path) is False
+    assert load_project_settings(tmp_path).dotenv is False
 
     # YAMTYPE_DOTENV=0 disables .env lookup
     (tmp_path / ".yamtype").write_text("dotenv = true\n", encoding="utf-8")
@@ -397,14 +402,16 @@ DUPLICATE=second
     )
 
     # UTF-8 BOM in .env and .yamtype handled cleanly
-    assert parse_dotenv("\ufeffBOM_KEY=from_bom\n") == {"BOM_KEY": "from_bom"}
+    monkeypatch.delenv("YAMTYPE_DOTENV", raising=False)
+    (tmp_path / ".env").write_bytes(b"\xef\xbb\xbfBOM_KEY=from_bom\n")
+    assert dict(load_dotenv_map(tmp_path, True)) == {"BOM_KEY": "from_bom"}
     (tmp_path / ".yamtype").write_bytes(b"\xef\xbb\xbfdotenv = false\n")
-    assert load_dotenv_setting(tmp_path) is False
+    assert load_project_settings(tmp_path).dotenv is False
 
     # Invalid UTF-8 in .yamtype and .env produce structured E006 without crashing
     (tmp_path / ".yamtype").write_bytes(b"dotenv = \xff\xfe\n")
     with pytest.raises(YamtypeError) as toml_exc:
-        load_dotenv_setting(tmp_path)
+        load_project_settings(tmp_path)
     assert toml_exc.value.diagnostics[0].code == "E006"
 
     (tmp_path / ".yamtype").unlink()

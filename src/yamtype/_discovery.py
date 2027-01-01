@@ -176,10 +176,11 @@ class NearMissHeader(NamedTuple):
 
 
 class DiscoveryResult(NamedTuple):
-    """Discovered !yamtype base files along with any near-miss header warnings."""
+    """Discovered !yamtype base files along with near-miss warnings and skipped sub-projects."""
 
     base_files: tuple[Path, ...]
     near_misses: tuple[NearMissHeader, ...]
+    skipped_subprojects: tuple[str, ...] = ()
 
 
 def _extract_header_token(rest: bytes) -> str:
@@ -516,20 +517,24 @@ def _effective_include_file(candidate: Path, resolved_target: Path, resolved_roo
     )
 
 
-def _should_prune_subdir(
+def _classify_subdir_prune(
     cur_dir: Path,
     dirname: str,
     rel_dir_prefix: str,
     matcher: _ExcludeMatcher,
-) -> bool:
+) -> Literal["keep", "prune", "subproject"]:
     if dirname.startswith(".") or dirname in DEFAULT_PRUNED_DIRS:
-        return True
+        return "prune"
     if matcher.is_excluded(f"{rel_dir_prefix}{dirname}"):
-        return True
+        return "prune"
     subdir = cur_dir / dirname
     if subdir.is_symlink():
-        return True
-    return _has_root_marker(subdir) or _is_venv_dir(subdir) or os.path.lexists(subdir / ".git")
+        return "prune"
+    if _is_venv_dir(subdir) or os.path.lexists(subdir / ".git"):
+        return "prune"
+    if _has_root_marker(subdir):
+        return "subproject"
+    return "keep"
 
 
 def validate_include_paths(
@@ -628,6 +633,7 @@ def _scan_dir_for_yamtype(
     seen_rel: set[str],
     found: list[tuple[str, Path]],
     near_misses: list[tuple[str, NearMissHeader]],
+    skipped_subprojects: set[str],
 ) -> None:
     for dirpath, dirnames, filenames in os.walk(start_dir, topdown=True, followlinks=False):
         cur_dir = Path(dirpath)
@@ -636,7 +642,11 @@ def _scan_dir_for_yamtype(
 
         kept_dirs: list[str] = []
         for d in sorted(dirnames):
-            if _should_prune_subdir(cur_dir, d, rel_dir_prefix, matcher):
+            reason = _classify_subdir_prune(cur_dir, d, rel_dir_prefix, matcher)
+            if reason == "subproject":
+                skipped_subprojects.add(f"{rel_dir_prefix}{d}")
+                continue
+            if reason == "prune":
                 continue
             kept_dirs.append(d)
         dirnames[:] = kept_dirs
@@ -715,9 +725,18 @@ def discover_yamtype_files_detailed(
     seen_rel: set[str] = set()
     found: list[tuple[str, Path]] = []
     near_misses: list[tuple[str, NearMissHeader]] = []
+    skipped_subprojects: set[str] = set()
 
     if include is None:
-        _scan_dir_for_yamtype(resolved_root, resolved_root, matcher, seen_rel, found, near_misses)
+        _scan_dir_for_yamtype(
+            resolved_root,
+            resolved_root,
+            matcher,
+            seen_rel,
+            found,
+            near_misses,
+            skipped_subprojects,
+        )
     else:
         for rel_entry in include:
             if matcher.is_excluded(rel_entry):
@@ -742,7 +761,13 @@ def discover_yamtype_files_detailed(
                 if rel_walk != "." and matcher.is_excluded(rel_walk):
                     continue
                 _scan_dir_for_yamtype(
-                    walk_root, resolved_root, matcher, seen_rel, found, near_misses
+                    walk_root,
+                    resolved_root,
+                    matcher,
+                    seen_rel,
+                    found,
+                    near_misses,
+                    skipped_subprojects,
                 )
             elif stat.S_ISREG(st.st_mode):
                 effective_file = _effective_include_file(candidate, resolved_target, resolved_root)
@@ -776,6 +801,7 @@ def discover_yamtype_files_detailed(
     return DiscoveryResult(
         base_files=tuple(path for _, path in found),
         near_misses=tuple(nm for _, nm in near_misses),
+        skipped_subprojects=tuple(sorted(skipped_subprojects)),
     )
 
 
@@ -1020,6 +1046,23 @@ def _e014_unlisted_overlay_file(
     return Diagnostic(code="E014", message=msg, file=str(cand_path))
 
 
+def validate_overlay_environments(
+    base_files: Sequence[Path],
+    per_base: Mapping[Path, Sequence[tuple[str, str, Path]]],
+    allowed_environments: Sequence[str],
+) -> list[Diagnostic]:
+    """Return E014 diagnostics for any sibling overlay whose env is not in allowed_environments."""
+    allowed_set = frozenset(allowed_environments)
+    diags: list[Diagnostic] = []
+    for base_path in base_files:
+        for cand_rel, env_part, cand_path in per_base.get(base_path, ()):
+            if env_part not in allowed_set:
+                diags.append(
+                    _e014_unlisted_overlay_file(cand_rel, env_part, allowed_environments, cand_path)
+                )
+    return diags
+
+
 def resolve_active_overlays(
     base_files: Sequence[Path],
     active_env: str,
@@ -1037,7 +1080,9 @@ def resolve_active_overlays(
         return {}, [_e012_invalid_env(active_env, env_source, config_root)]
 
     resolved_root = config_root.resolve()
-    if allowed_environments is not None and active_env not in allowed_environments:
+    allowed_set = frozenset(allowed_environments) if allowed_environments is not None else None
+    if allowed_set is not None and active_env not in allowed_set:
+        assert allowed_environments is not None
         return {}, [
             _e014_unlisted_active_env(active_env, allowed_environments, env_source, resolved_root)
         ]
@@ -1053,7 +1098,14 @@ def resolve_active_overlays(
     for base_path in base_files:
         matches: list[tuple[str, Path]] = []
         for cand_rel, env_part, cand_path in per_base.get(base_path, ()):
-            if allowed_environments is not None:
+            if allowed_set is not None:
+                assert allowed_environments is not None
+                if env_part not in allowed_set:
+                    diags.append(
+                        _e014_unlisted_overlay_file(
+                            cand_rel, env_part, allowed_environments, cand_path
+                        )
+                    )
                 is_match = env_part == active_env
             else:
                 is_match = _env_matches_overlay(base_path.stem, cand_path, env_part, active_env)
@@ -1134,26 +1186,3 @@ def discover_overlays_by_base(
         result[base_path] = tuple(cand_path for _, _, cand_path in items)
 
     return result, diags
-
-
-def discover_overlays(
-    config_root: Path,
-    *,
-    base_files: Sequence[Path] | None = None,
-    exclude: Sequence[str] = (),
-    include: Sequence[str] | None = None,
-) -> tuple[Path, ...]:
-    """Return all sibling untagged overlays across discovered base files in sorted POSIX order."""
-    resolved_root = config_root.resolve()
-    bases = (
-        tuple(base_files)
-        if base_files is not None
-        else discover_yamtype_files(resolved_root, exclude=exclude, include=include)
-    )
-    by_base, _ = discover_overlays_by_base(resolved_root, bases, exclude=exclude)
-    all_overlays: list[tuple[str, Path]] = []
-    for ovs in by_base.values():
-        for ov in ovs:
-            all_overlays.append((rel_posix_under_root(ov, resolved_root, root_resolved=True), ov))
-    all_overlays.sort(key=lambda pair: pair[0])
-    return tuple(p for _, p in all_overlays)

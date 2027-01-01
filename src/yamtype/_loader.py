@@ -27,12 +27,10 @@ from ._discovery import (
     scan_overlays_by_base,
     stream_has_yamtype_header,
     validate_include_paths,
+    validate_overlay_environments,
 )
 from ._discovery import (
     UseEnvironType as UseEnvironType,
-)
-from ._discovery import (
-    discover_overlays as discover_overlays,
 )
 from ._discovery import (
     discover_overlays_by_base as discover_overlays_by_base,
@@ -157,6 +155,7 @@ class CheckResult(NamedTuple):
     active_root: SectionIR | None = None
     warnings: tuple[Diagnostic, ...] = ()
     active_env: str | None = None
+    skipped_subprojects: tuple[str, ...] = ()
 
 
 class _ParsedBaseFile(NamedTuple):
@@ -1055,6 +1054,7 @@ def _discover_and_parse_base_files(
     ProjectSettings,
     tuple[Path, ...],
     tuple[NearMissHeader, ...],
+    tuple[str, ...],
     list[_ParsedBaseFile],
     list[Diagnostic],
 ]:
@@ -1074,6 +1074,7 @@ def _discover_and_parse_base_files(
     )
     base_files = discovery.base_files
     near_misses = discovery.near_misses
+    skipped_subprojects = discovery.skipped_subprojects
     if not base_files:
         msg = f"No !yamtype YAML files found under project root {config_root}"
         if near_misses:
@@ -1082,6 +1083,12 @@ def _discover_and_parse_base_files(
                 f" (found near-miss header(s): {hints} — "
                 "did you mean '!yamtype' or '!yamtype(<name>)'?)"
             )
+        if skipped_subprojects:
+            shown = ", ".join(skipped_subprojects[:3])
+            extra = (
+                f" (+ {len(skipped_subprojects) - 3} more)" if len(skipped_subprojects) > 3 else ""
+            )
+            msg += f" (skipped sub-project(s): {shown}{extra} — add to 'include' to scan)"
         raise FileNotFoundError(msg)
 
     parsed_files: list[_ParsedBaseFile] = []
@@ -1096,7 +1103,15 @@ def _discover_and_parse_base_files(
         if parsed is not None:
             parsed_files.append(parsed)
 
-    return config_root, settings, base_files, near_misses, parsed_files, diagnostics
+    return (
+        config_root,
+        settings,
+        base_files,
+        near_misses,
+        skipped_subprojects,
+        parsed_files,
+        diagnostics,
+    )
 
 
 def load_config_ir(
@@ -1113,6 +1128,7 @@ def load_config_ir(
         settings,
         base_files,
         _near_misses,
+        _skipped_subprojects,
         parsed_files,
         diagnostics,
     ) = _discover_and_parse_base_files(
@@ -1227,6 +1243,7 @@ def check_project(
         settings,
         base_files,
         near_misses,
+        skipped_subprojects,
         parsed_files,
         diagnostics,
     ) = _discover_and_parse_base_files(
@@ -1235,9 +1252,15 @@ def check_project(
     )
 
     active_env = resolve_active_env_arg(env_name, ignore_overlay=ignore_overlay)
+    check_env_allowlist = (
+        not check_all_overlays
+        and active_env is None
+        and not ignore_overlay
+        and settings.environments is not None
+    )
     scanned_overlays = (
         scan_overlays_by_base(config_root, base_files, exclude=settings.exclude)
-        if (check_all_overlays or active_env is not None)
+        if (check_all_overlays or active_env is not None or check_env_allowlist)
         else None
     )
     active_map: dict[Path, Path] = {}
@@ -1266,7 +1289,12 @@ def check_project(
             scanned_overlays=scanned_overlays,
             allowed_environments=settings.environments,
         )
-        diagnostics.extend(ov_disc_diags)
+        diagnostics.extend(d for d in ov_disc_diags if d not in diagnostics)
+    elif check_env_allowlist:
+        assert scanned_overlays is not None and settings.environments is not None
+        diagnostics.extend(
+            validate_overlay_environments(base_files, scanned_overlays, settings.environments)
+        )
 
     active_sections_by_path: dict[Path, SectionIR] = {p.path: p.section for p in parsed_files}
     checked_overlays_list: list[tuple[str, Path]] = []
@@ -1350,4 +1378,5 @@ def check_project(
         active_root=active_root,
         warnings=near_miss_warnings,
         active_env=active_env,
+        skipped_subprojects=skipped_subprojects,
     )

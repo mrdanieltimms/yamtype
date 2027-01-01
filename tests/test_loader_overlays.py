@@ -13,11 +13,26 @@ from yamtype._loader import (
     SectionIR,
     _stream_has_yamtype_header,
     check_project,
-    discover_overlays,
+    discover_overlays_by_base,
     discover_yamtype_files,
     find_config_root,
     load_config_ir,
 )
+
+
+def _all_overlays(
+    config_root: Path,
+    *,
+    base_files: list[Path] | None = None,
+    exclude: tuple[str, ...] = (),
+) -> tuple[Path, ...]:
+    bases = (
+        tuple(base_files)
+        if base_files is not None
+        else discover_yamtype_files(config_root, exclude=exclude)
+    )
+    by_base, _ = discover_overlays_by_base(config_root, bases, exclude=exclude)
+    return tuple(sorted((ov for ovs in by_base.values() for ov in ovs), key=lambda p: p.as_posix()))
 
 
 def _write(path: Path, text: str) -> Path:
@@ -484,7 +499,7 @@ def test_k8s_configmap_internal_symlinks_escaping_symlinks_and_empty_env_name(
     # Self-referential symlink loop must not crash discover_overlays or overlay resolution
     _symlink_or_skip(k8s_root / "config.loop.yaml", "config.loop.yaml")
 
-    discovered = discover_overlays(k8s_root)
+    discovered = _all_overlays(k8s_root)
     assert [p.name for p in discovered] == ["config.prod.yaml"]
 
     loaded = load_config_ir(root_env=str(k8s_root), env_name="prod")
@@ -828,7 +843,7 @@ def test_multifile_overlay_edge_cases_case_insensitive_dots_symlinks_and_dual_ex
     _write(dot_proj / "config..prod.yaml", "not: valid: [yaml\n")
     _write(dot_proj / "config.prod..yaml", "also: broken: [\n")
     _write(dot_proj / "config...yaml", "dots: broken: [\n")
-    assert discover_overlays(dot_proj) == ()
+    assert _all_overlays(dot_proj) == ()
     assert check_project(root_env=str(dot_proj), env_name=None).diagnostics == ()
     for bad_env in (".", ".prod", "prod."):
         with pytest.raises(YamtypeError) as exc_dot:
@@ -841,7 +856,7 @@ def test_multifile_overlay_edge_cases_case_insensitive_dots_symlinks_and_dual_ex
     _write(real_proj / "config.prod.yaml", "a: 2\n")
     link_proj = tmp_path / "link_proj"
     _symlink_or_skip(link_proj, real_proj, target_is_directory=True)
-    linked_ovs = discover_overlays(link_proj, base_files=[link_proj / "config.yaml"])
+    linked_ovs = _all_overlays(link_proj, base_files=[link_proj / "config.yaml"])
     assert [p.name for p in linked_ovs] == ["config.prod.yaml"]
 
     # 3. Same-stem dual base files (app.yaml + app.yml) bind only to matching-extension overlays
@@ -963,8 +978,8 @@ def test_discover_overlays_respects_excluded_parent_dirs_and_preserves_leaf_meta
     _write(tmp_path / "sub" / "app.prod.yaml", "items:\n  - 10\n  - 20\nsecret: prod_literal\n")
 
     # Parent directory exclusion applies even when base_files is passed explicitly
-    assert discover_overlays(tmp_path, base_files=[sub_base], exclude=("sub",)) == ()
-    assert [p.name for p in discover_overlays(tmp_path, base_files=[sub_base])] == ["app.prod.yaml"]
+    assert _all_overlays(tmp_path, base_files=[sub_base], exclude=("sub",)) == ()
+    assert [p.name for p in _all_overlays(tmp_path, base_files=[sub_base])] == ["app.prod.yaml"]
 
     # Overlay preserves base_file/base_line, updates source_file/source_line to key line,
     # and retains env_var even when overriding an !env leaf with a literal value
@@ -1025,7 +1040,7 @@ def test_unreadable_overlay_reports_e006_and_case_insensitive_exclude(tmp_path: 
         assert [p.relative_to(loaded.root_path).as_posix() for p in loaded.config_files] == [
             "app.yaml"
         ]
-        assert discover_overlays(ci_proj, exclude=("ARCHIVE", "APP.PROD.YAML")) == ()
+        assert _all_overlays(ci_proj, exclude=("ARCHIVE", "APP.PROD.YAML")) == ()
         with pytest.raises(YamtypeError) as exc_ex:
             load_config_ir(root_env=str(ci_proj), env_name="prod")
         assert [d.code for d in exc_ex.value.diagnostics] == ["E012"]
@@ -1176,6 +1191,10 @@ def test_pruning_dot_dirs_venvs_site_packages_subprojects_tests_and_mlruns(
         "config.yaml"
     ]
     assert [e.name for e in loaded.root.entries] == ["app"]
+    # Sub-projects with own pyproject.toml/.yamtype are recorded (not .git worktrees or venvs)
+    res_pruned = check_project(root_env=str(proj), env_name=None)
+    assert res_pruned.diagnostics == ()
+    assert res_pruned.skipped_subprojects == ("services/billing", "subapp")
 
     # A normal non-venv folder named `env/` (no pyvenv.cfg / conda-meta / activate) IS scanned
     proj_non_venv = tmp_path / "non_venv_env_dir"
@@ -1213,6 +1232,7 @@ def test_include_setting_scoping_opt_in_dedup_and_security(tmp_path: Path) -> No
         "subpkg/sub.yaml",
         "tests/e2e_cfg/e2e.yaml",
     ]
+    assert check_project(root_env=str(proj), env_name="prod").skipped_subprojects == ()
     top = {e.name: e for e in loaded.root.entries}
     assert set(top.keys()) == {"app", "promos", "subpkg", "e2e"}
     app_sec = top["app"]
@@ -1462,3 +1482,43 @@ app:
         _write(tmp_path / "config.yaml", f"!yamtype({reserved})\nx: !int 1\n")
         res_mount = check_project(root_env=str(tmp_path), env_name=None)
         assert [d.code for d in res_mount.diagnostics] == ["E004"]
+
+
+def test_unlisted_overlay_blocks_loading_and_check_with_environments(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proj = tmp_path / "proj"
+    _write(proj / ".yamtype", 'environments = ["dev", "prod"]\n')
+    _write(proj / "config.yaml", "!yamtype\na: !int 1\n")
+    _write(proj / "config.prdo.yaml", "a: 2\n")
+    _write(proj / "promos.yaml", "!yamtype(promos)\nb: !int 1\n")
+    _write(proj / "promos.prod.yaml", "b: 2\n")
+
+    # Active env loading rejects unlisted sibling overlay even when another file matches prod
+    with pytest.raises(YamtypeError) as exc:
+        load_config_ir(root_env=str(proj), env_name="prod")
+    assert [d.code for d in exc.value.diagnostics] == ["E014"]
+    assert "config.prdo.yaml" in exc.value.diagnostics[0].message
+
+    # check_project catches E014 without duplicates for both CLI (check_all=True) and yp.check()
+    for check_all in (True, False):
+        res_prod = check_project(root_env=str(proj), env_name="prod", check_all_overlays=check_all)
+        assert [d.code for d in res_prod.diagnostics] == ["E014"]
+        res_base = check_project(root_env=str(proj), env_name=None, check_all_overlays=check_all)
+        assert [d.code for d in res_base.diagnostics] == ["E014"]
+
+    # Runtime yp.check() catches E014 both with YAMTYPE_ENV=prod and with YAMTYPE_ENV unset
+    import yamtype as yp
+
+    monkeypatch.setenv("YAMTYPE_ROOT", str(proj))
+    for env_val in ("prod", None):
+        if env_val is None:
+            monkeypatch.delenv("YAMTYPE_ENV", raising=False)
+        else:
+            monkeypatch.setenv("YAMTYPE_ENV", env_val)
+        with pytest.raises(YamtypeError) as exc_yp:
+            yp.check()
+        assert [d.code for d in exc_yp.value.diagnostics] == ["E014"]
+
+    # Base-only load_config_ir (used by yamtype sync / no active overlay) does not scan overlays
+    assert load_config_ir(root_env=str(proj), env_name=None).active_overlays == ()

@@ -155,6 +155,7 @@ def _cmd_check(*, strict_env: bool, as_json: bool) -> int:
             "overlays": [str(p) for p in result.overlay_files],
             "diagnostics": [],
             "warnings": [w.to_dict() for w in result.warnings],
+            "skipped_subprojects": list(result.skipped_subprojects),
         }
         print(json.dumps(payload, indent=2))
     else:
@@ -178,6 +179,17 @@ def _cmd_check(*, strict_env: bool, as_json: bool) -> int:
         elif warn_count > 1:
             summary += f" ({warn_count} warnings)"
         _safe_print(summary)
+        if result.skipped_subprojects:
+            shown = ", ".join(result.skipped_subprojects[:5])
+            extra = (
+                f" (+ {len(result.skipped_subprojects) - 5} more)"
+                if len(result.skipped_subprojects) > 5
+                else ""
+            )
+            _safe_print(
+                f"Note: skipped sub-project(s) with own pyproject.toml/.yamtype: "
+                f"{shown}{extra} (add to 'include' to scan)"
+            )
     return 0
 
 

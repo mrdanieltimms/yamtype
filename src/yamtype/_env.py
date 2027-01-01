@@ -310,17 +310,6 @@ def _parse_dotenv_internal(text: str) -> tuple[dict[str, str] | None, str | None
     return result, None
 
 
-def parse_dotenv(text: str) -> dict[str, str]:
-    """Parse a .env file into a plain dict without mutating os.environ."""
-    try:
-        parsed, err_msg = _parse_dotenv_internal(text)
-    finally:
-        text = ""
-    if err_msg is not None or parsed is None:
-        _raise_e006(err_msg or "Malformed .env syntax")
-    return parsed
-
-
 def _parse_dotenv_flag_str(raw: str | None) -> bool | None:
     """Strictly parse a raw YAMTYPE_DOTENV value; None if unset, bool if valid, else E006."""
     if raw is None:
@@ -598,11 +587,6 @@ def load_project_settings(config_root: Path) -> ProjectSettings:
     return ProjectSettings()
 
 
-def load_dotenv_setting(config_root: Path) -> bool | str:
-    """Read optional dotenv setting from <root>/.yamtype or <root>/pyproject.toml."""
-    return load_project_settings(config_root).dotenv
-
-
 class _UnsetDotenvFlagType:
     """Sentinel type indicating dotenv_file_signature should read YAMTYPE_DOTENV itself."""
 
@@ -755,31 +739,6 @@ def lookup_dotenv_raw_with_sig(
             raw_val = env_file_map[var_name]
             return True, raw_val, fp
         return False, None, fp
-    finally:
-        dotenv_map = None
-        env_file_map = None
-        raw_val = None
-
-
-def lookup_env_raw(
-    var_name: str,
-    config_root: Path,
-    dotenv_setting: bool | str,
-    dotenv_map: Mapping[str, str] | None = None,
-) -> tuple[bool, str | None]:
-    """Resolve raw env value with precedence: os.environ -> .env fallback."""
-    env_file_map: Mapping[str, str] | None = None
-    raw_val: str | None = None
-    try:
-        raw_val = os.environ.get(var_name)
-        if raw_val is not None:
-            return True, raw_val
-        env_file_map = (
-            dotenv_map if dotenv_map is not None else load_dotenv_map(config_root, dotenv_setting)
-        )
-        if var_name in env_file_map:
-            return True, env_file_map[var_name]
-        return False, None
     finally:
         dotenv_map = None
         env_file_map = None

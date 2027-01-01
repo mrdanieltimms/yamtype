@@ -12,6 +12,7 @@ from typing import NamedTuple, cast
 from ._discovery import rel_posix_under_root
 from ._grammar import EnvSpec
 from ._loader import EnvBindingIR, LeafIR, LoadedConfigIR, SectionIR
+from ._runtime import export_key
 
 _MAX_TAG_LEN = 32
 _MAX_STR_LEN = 28
@@ -423,17 +424,7 @@ def format_tree_human(
 
 
 def _serialize_json_key(key: object, root_path: Path) -> str:
-    if isinstance(key, str):
-        return key
-    if isinstance(key, bool):
-        return "true" if key else "false"
-    if isinstance(key, (int, float)):
-        return str(key)
-    if isinstance(key, (dt.datetime, dt.date)):
-        return key.isoformat()
-    if isinstance(key, Path):
-        return _format_path_posix(key, root_path)
-    return str(key)
+    return _format_path_posix(key, root_path) if isinstance(key, Path) else export_key(key)
 
 
 def _serialize_json_value(val: object, root_path: Path) -> object:

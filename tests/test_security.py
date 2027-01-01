@@ -19,8 +19,7 @@ from yamtype._env import (
     MAX_CONFIG_FILE_BYTES,
     _RedactedEnvMap,
     load_dotenv_map,
-    load_dotenv_setting,
-    parse_dotenv,
+    load_project_settings,
     resolve_dotenv_path,
     safe_read_file_bytes,
 )
@@ -275,7 +274,7 @@ def test_critical1_sentry_mapping_traversal_and_unexpected_exception_clear_local
     _assert_sentry_clean(exc_chk.value)
 
     # 2. If a custom Mapping raises unexpectedly during lookup, dotenv_map is still cleared in
-    #    resolve_env_value / _try_resolve_env_scalar / lookup_env_raw via finally blocks
+    #    resolve_env_value / _try_resolve_env_scalar / lookup_dotenv_raw_with_sig via finally blocks
     loaded = load_config_ir(root_env=str(tmp_path), env_name=None)
     from yamtype._loader import EnvBindingIR, LeafIR, SectionIR
 
@@ -572,7 +571,7 @@ def test_critical3_dotenv_decode_and_syntax_errors_never_leak_raw_bytes_or_secre
     assert exc_lazy.value.diagnostics[0].code == "E006"
     _assert_no_secret_in_exception(exc_lazy.value, secret_before)
 
-    # 2. Malformed unclosed quote in .env (both via load_dotenv_map and direct parse_dotenv)
+    # 2. Malformed unclosed quote in .env (redacted via load_dotenv_map)
     _write(
         tmp_path / ".env",
         f'AWS_SECRET={secret_before}\nBAD_KEY="{secret_unclosed}\n',
@@ -581,11 +580,6 @@ def test_critical3_dotenv_decode_and_syntax_errors_never_leak_raw_bytes_or_secre
         load_dotenv_map(tmp_path, True)
     assert exc_unclosed.value.diagnostics[0].code == "E006"
     _assert_no_secret_in_exception(exc_unclosed.value, secret_before, secret_unclosed)
-
-    with pytest.raises(YamtypeError) as exc_direct:
-        parse_dotenv(f'AWS_SECRET={secret_before}\nBAD_KEY="{secret_unclosed}\n')
-    assert exc_direct.value.diagnostics[0].code == "E006"
-    _assert_no_secret_in_exception(exc_direct.value, secret_before, secret_unclosed)
 
 
 # ---------------------------------------------------------------------------
@@ -683,14 +677,14 @@ def test_critical4_settings_and_dotenv_containment_and_k8s_internal_symlinks(
     # Escaping .yamtype symlink -> E006
     _symlink_or_skip(proj / ".yamtype", outside_toml)
     with pytest.raises(YamtypeError) as exc_rc:
-        load_dotenv_setting(proj)
+        load_project_settings(proj)
     assert exc_rc.value.diagnostics[0].code == "E006"
     (proj / ".yamtype").unlink()
 
     # Escaping pyproject.toml symlink -> E006
     _symlink_or_skip(proj / "pyproject.toml", outside_toml)
     with pytest.raises(YamtypeError) as exc_py:
-        load_dotenv_setting(proj)
+        load_project_settings(proj)
     assert exc_py.value.diagnostics[0].code == "E006"
     (proj / "pyproject.toml").unlink()
 
@@ -721,7 +715,7 @@ def test_critical4_settings_and_dotenv_containment_and_k8s_internal_symlinks(
 
         _write(proj / ".yamtype", f"dotenv = {json.dumps(bad_dotenv)}\n")
         with pytest.raises(YamtypeError) as exc_toml_path:
-            load_dotenv_setting(proj)
+            load_project_settings(proj)
         assert exc_toml_path.value.diagnostics[0].code == "E006", f"Failed in TOML: {bad_dotenv!r}"
     (proj / ".yamtype").unlink()
 
@@ -784,7 +778,7 @@ def test_critical4_special_files_and_size_cap_rejected(
         _write_cfg(fifo_toml_dir / "config.yaml", "x: !int 1\n")
         os.mkfifo(fifo_toml_dir / ".yamtype")
         with pytest.raises(YamtypeError) as exc_fifo_toml:
-            load_dotenv_setting(fifo_toml_dir)
+            load_project_settings(fifo_toml_dir)
         assert exc_fifo_toml.value.diagnostics[0].code == "E006"
 
     # 2. Oversized files (> MAX_CONFIG_FILE_BYTES) rejected with E006
@@ -815,7 +809,7 @@ def test_critical4_special_files_and_size_cap_rejected(
     big_toml.mkdir()
     (big_toml / ".yamtype").write_bytes(oversize_bytes)
     with pytest.raises(YamtypeError) as exc_big_toml:
-        load_dotenv_setting(big_toml)
+        load_project_settings(big_toml)
     assert exc_big_toml.value.diagnostics[0].code == "E006"
 
     # 3. Pseudo-files reporting st_size == 0 (like Linux /proc/*) still respect read size cap
@@ -894,7 +888,7 @@ def test_high2_dotenv_disabled_by_default_opt_in_only(
     monkeypatch.delenv("STRAY_ENV_SECRET", raising=False)
     monkeypatch.delenv("YAMTYPE_DOTENV", raising=False)
 
-    assert load_dotenv_setting(tmp_path) is False
+    assert load_project_settings(tmp_path).dotenv is False
     res_default = check_project(root_env=str(tmp_path), env_name=None, strict_env=True)
     assert [d.code for d in res_default.diagnostics] == ["E005"]
 
@@ -1125,7 +1119,13 @@ print(build_sdist(out))
 # ---------------------------------------------------------------------------
 
 
-def test_high3_parse_dotenv_hardening() -> None:
+def test_high3_parse_dotenv_hardening(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("YAMTYPE_DOTENV", raising=False)
+
+    def _parse(text: str) -> dict[str, str]:
+        (tmp_path / ".env").write_bytes(text.encode("utf-8"))
+        return dict(load_dotenv_map(tmp_path, True))
+
     pem_key = (
         "-----BEGIN PRIVATE KEY-----\n"
         "MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQC\n"
@@ -1148,7 +1148,7 @@ def test_high3_parse_dotenv_hardening() -> None:
         'EMPTY_DQ=""\n'
         "EMPTY_SQ=''\n"
     )
-    parsed = parse_dotenv(content)
+    parsed = _parse(content)
     assert parsed["PASS"] == "#s3cr3t!"
     assert parsed["PASS_WITH_COMMENT"] == "#s3cr3t!"
     assert parsed["TLS_PEM"] == pem_key
@@ -1169,11 +1169,11 @@ def test_high3_parse_dotenv_hardening() -> None:
 
     # Unicode line separators must NEVER split lines or inject new keys
     for sep in ("\u2028", "\u2029", "\x85", "\x0b", "\x0c"):
-        injected_val = parse_dotenv(f"SAFE=ok{sep}EVIL_INJECTED=pwned\n")
+        injected_val = _parse(f"SAFE=ok{sep}EVIL_INJECTED=pwned\n")
         assert "EVIL_INJECTED" not in injected_val
         assert injected_val == {"SAFE": f"ok{sep}EVIL_INJECTED=pwned"}
 
-        injected_comment = parse_dotenv(f"# comment{sep}EVIL_INJECTED=pwned\nREAL=1\n")
+        injected_comment = _parse(f"# comment{sep}EVIL_INJECTED=pwned\nREAL=1\n")
         assert "EVIL_INJECTED" not in injected_comment
         assert injected_comment == {"REAL": "1"}
 
@@ -1190,8 +1190,9 @@ def test_high3_parse_dotenv_hardening() -> None:
         "KEY='",
     ]
     for bad in bad_inputs:
+        (tmp_path / ".env").write_bytes(bad.encode("utf-8"))
         with pytest.raises(YamtypeError) as exc_bad:
-            parse_dotenv(bad)
+            load_dotenv_map(tmp_path, True)
         assert exc_bad.value.diagnostics[0].code == "E006", f"Expected E006 for {bad!r}"
         _assert_no_secret_in_exception(exc_bad.value, "secret_val", "unclosed_secret_123")
 

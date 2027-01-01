@@ -1043,3 +1043,61 @@ def test_cli_check_near_miss_warnings_and_allowed_environments_e014(tmp_path: Pa
     assert tree_payload["diagnostics"][0]["code"] == "E014"
     assert "--env 'prdo'" in tree_payload["diagnostics"][0]["message"]
     assert "did you mean 'prod'?" in tree_payload["diagnostics"][0]["message"]
+
+
+def test_cli_check_reports_skipped_monorepo_subprojects(tmp_path: Path) -> None:
+    mono = tmp_path / "mono"
+    (mono / "packages" / "billing").mkdir(parents=True)
+    (mono / "services" / "pricing").mkdir(parents=True)
+    (mono / "worktrees" / "feat").mkdir(parents=True)
+
+    (mono / "pyproject.toml").write_text('[project]\nname = "mono"\n', encoding="utf-8")
+    (mono / "packages" / "billing" / "pyproject.toml").write_text(
+        '[project]\nname = "billing"\n', encoding="utf-8"
+    )
+    (mono / "packages" / "billing" / "billing.yaml").write_text(
+        "!yamtype(billing)\nrate: !float 0.2\n", encoding="utf-8"
+    )
+    (mono / "services" / "pricing" / ".yamtype").write_text("", encoding="utf-8")
+    (mono / "services" / "pricing" / "pricing.yaml").write_text(
+        "!yamtype(pricing)\nmargin: !float 0.3\n", encoding="utf-8"
+    )
+    # Nested .git worktree is silently skipped (not listed as a monorepo sub-project)
+    (mono / "worktrees" / "feat" / ".git").write_text("gitdir: ../../.git/worktrees/feat\n")
+    (mono / "worktrees" / "feat" / "pyproject.toml").write_text('[project]\nname = "wt"\n')
+
+    env = dict(os.environ, YAMTYPE_ROOT=str(mono))
+    env.pop("YAMTYPE_ENV", None)
+
+    # 1. Zero root !yamtype files -> exit 2 error message mentions skipped sub-projects
+    res_empty = _run_cli(["check"], cwd=mono, env=env)
+    assert res_empty.returncode == 2
+    assert "packages/billing" in res_empty.stderr
+    assert "services/pricing" in res_empty.stderr
+    assert "worktrees/feat" not in res_empty.stderr
+
+    # 2. With root config -> check prints a note and JSON reports skipped_subprojects
+    (mono / "config.yaml").write_text("!yamtype\napp_name: !str mono\n", encoding="utf-8")
+    res_ok = _run_cli(["check"], cwd=mono, env=env)
+    assert res_ok.returncode == 0
+    assert "OK: config.yaml valid" in res_ok.stdout
+    assert "Note: skipped sub-project(s)" in res_ok.stdout
+    assert "packages/billing" in res_ok.stdout
+    assert "services/pricing" in res_ok.stdout
+    assert "worktrees/feat" not in res_ok.stdout
+
+    res_json = _run_cli(["check", "--json"], cwd=mono, env=env)
+    assert res_json.returncode == 0
+    payload = json.loads(res_json.stdout)
+    assert payload["skipped_subprojects"] == ["packages/billing", "services/pricing"]
+
+    # 3. Adding to include / exclude clears the note
+    (mono / ".yamtype").write_text(
+        'include = ["config.yaml", "packages/billing"]\nexclude = ["services/pricing"]\n',
+        encoding="utf-8",
+    )
+    res_inc = _run_cli(["check"], cwd=mono, env=env)
+    assert res_inc.returncode == 0
+    assert "Note: skipped sub-project(s)" not in res_inc.stdout
+    res_inc_json = _run_cli(["check", "--json"], cwd=mono, env=env)
+    assert json.loads(res_inc_json.stdout)["skipped_subprojects"] == []

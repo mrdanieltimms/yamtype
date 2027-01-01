@@ -49,8 +49,7 @@ _env_lock: threading.Lock = threading.Lock()
 _ipython_hook_lock: threading.Lock = threading.Lock()
 _cache_gen: int = 0
 _CACHE: dict[tuple[str | None, str | None], _CacheEntry] = {}
-_RESOLVED_ROOTS: dict[tuple[str | None, str | None], Path] = {}
-_INVALIDATED_ROOTS: dict[tuple[str | None, str | None], Path] = {}
+_RESOLVED_ROOTS: dict[str | None, Path] = {}
 _ipython_hook_shells: weakref.WeakSet[object] = weakref.WeakSet()
 _ipython_hook_unweakref_shells: list[object] = []
 
@@ -90,7 +89,6 @@ def _at_fork_child() -> None:
     _ipython_hook_lock = threading.Lock()
     _CACHE.clear()
     _RESOLVED_ROOTS.clear()
-    _INVALIDATED_ROOTS.clear()
     _cache_gen += 1
 
 
@@ -325,7 +323,8 @@ class _FrozenNode:
     def __repr__(self) -> str:
         data: dict[str, object] = object.__getattribute__(self, "_data")
         inner = ", ".join(f"{k}={v!r}" for k, v in data.items())
-        return f"_FrozenNode({inner})"
+        path: str = object.__getattribute__(self, "_path")
+        return f"{path.rpartition('.')[2] or 'config'}({inner})"
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, _FrozenNode):
@@ -486,7 +485,6 @@ def _ipython_pre_run_cell(
         for key, old_entry in stale:
             if _CACHE.get(key) is old_entry:
                 del _CACHE[key]
-                _INVALIDATED_ROOTS[key] = old_entry.root_path
                 invalidated = True
         if invalidated:
             with _env_lock:
@@ -539,52 +537,67 @@ def _ensure_ipython_hook_registered() -> bool:
         return True
 
 
+def _root_env_for(root_env: str | None) -> str | None:
+    """Return the root already in use for YAMTYPE_ROOT, so os.chdir() never switches project."""
+    known_root = _RESOLVED_ROOTS.get(root_env)
+    return str(known_root) if known_root is not None else root_env
+
+
+def _store_locked(
+    cache_key: tuple[str | None, str | None],
+    section: SectionIR,
+    *,
+    root_path: Path,
+    config_files: tuple[Path, ...],
+    active_overlays: tuple[Path, ...],
+    dotenv_setting: bool | str,
+    active_env: str | None,
+    track_files: bool,
+) -> _FrozenNode:
+    """Materialize and cache a loaded config. Caller must hold _lock."""
+    node = _materialize_section(section, root_path, dotenv_setting)
+    watched = (
+        _collect_watched_files(
+            root_path,
+            config_files,
+            active_overlays,
+            dotenv_setting,
+            active_env=active_env,
+        )
+        if track_files
+        else ()
+    )
+    _CACHE[cache_key] = _CacheEntry(root_path=root_path, node=node, watched_files=watched)
+    _RESOLVED_ROOTS[cache_key[0]] = root_path
+    return node
+
+
+def _load_locked(cache_key: tuple[str | None, str | None], *, track_files: bool) -> _FrozenNode:
+    """Load config from disk and cache it. Caller must hold _lock."""
+    from ._loader import load_config_ir
+
+    loaded = load_config_ir(
+        root_env=_root_env_for(cache_key[0]),
+        env_name=cache_key[1],
+        mapping_factory=_make_frozen_dict,
+    )
+    return _store_locked(
+        cache_key,
+        loaded.root,
+        root_path=loaded.root_path,
+        config_files=loaded.config_files,
+        active_overlays=loaded.active_overlays,
+        dotenv_setting=loaded.dotenv_setting,
+        active_env=loaded.active_env,
+        track_files=track_files,
+    )
+
+
 def _load_and_cache(cache_key: tuple[str | None, str | None]) -> _FrozenNode:
     track_files = _get_active_ipython_shell() is not None
     with _lock:
         entry = _CACHE.get(cache_key)
-        if entry is not None:
-            node = entry.node
-        else:
-            prev_root = _INVALIDATED_ROOTS.get(cache_key)
-            from ._loader import load_config_ir
-
-            try:
-                loaded = load_config_ir(
-                    root_env=cache_key[0],
-                    env_name=cache_key[1],
-                    mapping_factory=_make_frozen_dict,
-                )
-            except FileNotFoundError:
-                if prev_root is None or (
-                    cache_key[0] is not None
-                    and (cache_key[0] == "" or Path(cache_key[0]).is_absolute())
-                ):
-                    raise
-                loaded = load_config_ir(
-                    root_env=str(prev_root),
-                    env_name=cache_key[1],
-                    mapping_factory=_make_frozen_dict,
-                )
-            node = _materialize_section(loaded.root, loaded.root_path, loaded.dotenv_setting)
-            watched = (
-                _collect_watched_files(
-                    loaded.root_path,
-                    loaded.config_files,
-                    loaded.active_overlays,
-                    loaded.dotenv_setting,
-                    active_env=loaded.active_env,
-                )
-                if track_files
-                else ()
-            )
-            _CACHE[cache_key] = _CacheEntry(
-                root_path=loaded.root_path,
-                node=node,
-                watched_files=watched,
-            )
-            _RESOLVED_ROOTS[cache_key] = loaded.root_path
-            _INVALIDATED_ROOTS.pop(cache_key, None)
+        node = entry.node if entry is not None else _load_locked(cache_key, track_files=track_files)
     if track_files:
         _ensure_ipython_hook_registered()
     return node
@@ -625,69 +638,15 @@ def reload() -> None:
     cache_key = (os.environ.get("YAMTYPE_ROOT"), os.environ.get("YAMTYPE_ENV"))
     track_files = _get_active_ipython_shell() is not None
     with _lock:
-        cached = _CACHE.get(cache_key)
-        prev_root = (
-            cached.root_path
-            if cached is not None
-            else (_INVALIDATED_ROOTS.get(cache_key) or _RESOLVED_ROOTS.get(cache_key))
-        )
-        evicted_roots = {k: e.root_path for k, e in _CACHE.items()}
         with _env_lock:
             _CACHE.clear()
-            _INVALIDATED_ROOTS.update(evicted_roots)
-            if prev_root is not None:
-                _INVALIDATED_ROOTS[cache_key] = prev_root
             _cache_gen += 1
-        from ._loader import load_config_ir
-
-        if cached is not None:
-            loaded = load_config_ir(
-                root_env=str(cached.root_path),
-                env_name=cache_key[1],
-                mapping_factory=_make_frozen_dict,
-            )
-        else:
-            try:
-                loaded = load_config_ir(
-                    root_env=cache_key[0],
-                    env_name=cache_key[1],
-                    mapping_factory=_make_frozen_dict,
-                )
-            except FileNotFoundError:
-                if prev_root is None or (
-                    cache_key[0] is not None
-                    and (cache_key[0] == "" or Path(cache_key[0]).is_absolute())
-                ):
-                    raise
-                loaded = load_config_ir(
-                    root_env=str(prev_root),
-                    env_name=cache_key[1],
-                    mapping_factory=_make_frozen_dict,
-                )
-        node = _materialize_section(loaded.root, loaded.root_path, loaded.dotenv_setting)
-        watched = (
-            _collect_watched_files(
-                loaded.root_path,
-                loaded.config_files,
-                loaded.active_overlays,
-                loaded.dotenv_setting,
-                active_env=loaded.active_env,
-            )
-            if track_files
-            else ()
-        )
-        _CACHE[cache_key] = _CacheEntry(
-            root_path=loaded.root_path,
-            node=node,
-            watched_files=watched,
-        )
-        _RESOLVED_ROOTS[cache_key] = loaded.root_path
-        _INVALIDATED_ROOTS.pop(cache_key, None)
+        _load_locked(cache_key, track_files=track_files)
     if track_files:
         _ensure_ipython_hook_registered()
 
 
-def _export_key(key: object) -> str:
+def export_key(key: object) -> str:
     if isinstance(key, str):
         return key
     if isinstance(key, bool):
@@ -696,14 +655,12 @@ def _export_key(key: object) -> str:
         return str(key)
     if isinstance(key, (dt.datetime, dt.date)):
         return key.isoformat()
-    if isinstance(key, Path):
-        return str(key)
     return str(key)
 
 
 def _export_frozen_dict(mapping: _FrozenDict[object, object]) -> dict[str, object]:
     raw_data: dict[object, object] = object.__getattribute__(cast(object, mapping), "_data")
-    return {_export_key(k): _export_value(v) for k, v in raw_data.items()}
+    return {export_key(k): _export_value(v) for k, v in raw_data.items()}
 
 
 def _export_value(val: object) -> object:
@@ -725,7 +682,7 @@ def _export_value(val: object) -> object:
         return [_export_value(item) for item in seq]
     if isinstance(val, Mapping):
         mapping = cast(Mapping[object, object], val)
-        return {_export_key(k): _export_value(v) for k, v in mapping.items()}
+        return {export_key(k): _export_value(v) for k, v in mapping.items()}
     return str(val)
 
 
@@ -763,33 +720,13 @@ def check(*, strict_env: bool = True, _stacklevel: int = 2) -> None:
     track_files = _get_active_ipython_shell() is not None
     start_gen = _cache_gen
     cached = _CACHE.get(cache_key)
-    root_env = str(cached.root_path) if cached is not None else cache_key[0]
-    try:
-        result = check_project(
-            root_env=root_env,
-            env_name=cache_key[1],
-            strict_env=strict_env,
-            check_all_overlays=False,
-            mapping_factory=_make_frozen_dict if cached is None else dict,
-        )
-    except FileNotFoundError:
-        prev_root = _INVALIDATED_ROOTS.get(cache_key)
-        if (
-            cached is not None
-            or prev_root is None
-            or (
-                cache_key[0] is not None
-                and (cache_key[0] == "" or Path(cache_key[0]).is_absolute())
-            )
-        ):
-            raise
-        result = check_project(
-            root_env=str(prev_root),
-            env_name=cache_key[1],
-            strict_env=strict_env,
-            check_all_overlays=False,
-            mapping_factory=_make_frozen_dict,
-        )
+    result = check_project(
+        root_env=_root_env_for(cache_key[0]),
+        env_name=cache_key[1],
+        strict_env=strict_env,
+        check_all_overlays=False,
+        mapping_factory=_make_frozen_dict if cached is None else dict,
+    )
     if result.diagnostics:
         raise_yamtype_error(result.diagnostics)
     for warn in result.warnings:
@@ -798,29 +735,16 @@ def check(*, strict_env: bool = True, _stacklevel: int = 2) -> None:
     if cached is None and result.active_root is not None:
         with _lock:
             if cache_key not in _CACHE and _cache_gen == start_gen:
-                node = _materialize_section(
+                _store_locked(
+                    cache_key,
                     result.active_root,
-                    result.root_path,
-                    result.dotenv_setting,
-                )
-                watched = (
-                    _collect_watched_files(
-                        result.root_path,
-                        result.config_files,
-                        result.overlay_files,
-                        result.dotenv_setting,
-                        active_env=result.active_env,
-                    )
-                    if track_files
-                    else ()
-                )
-                _CACHE[cache_key] = _CacheEntry(
                     root_path=result.root_path,
-                    node=node,
-                    watched_files=watched,
+                    config_files=result.config_files,
+                    active_overlays=result.overlay_files,
+                    dotenv_setting=result.dotenv_setting,
+                    active_env=result.active_env,
+                    track_files=track_files,
                 )
-                _RESOLVED_ROOTS[cache_key] = result.root_path
-                _INVALIDATED_ROOTS.pop(cache_key, None)
                 cached_now = True
     if cached_now and track_files:
         _ensure_ipython_hook_registered()
