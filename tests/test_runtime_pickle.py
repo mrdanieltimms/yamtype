@@ -16,7 +16,7 @@ import pytest
 
 import yamtype as yp
 from yamtype._grammar import YamtypeError
-from yamtype._runtime import _FrozenDict, _FrozenNode
+from yamtype._runtime import _FrozenNode
 
 
 def _mp_read_config_in_worker() -> tuple[float, str]:
@@ -27,6 +27,28 @@ def _mp_read_config_in_worker() -> tuple[float, str]:
 
 def _mp_resolve_pickled_node(node: Any) -> str:
     return str(node.api_key)
+
+
+def _mp_verify_containers_and_isolation(
+    node: Any,
+) -> tuple[bool, bool, bool, list[dict[str, int]], dict[str, list[int]]]:
+    import yamtype as worker_yp
+
+    recs = worker_yp.sec.records  # type: ignore[attr-defined]
+    mat = node.grouped
+    is_exact = (
+        type(recs) is list
+        and type(recs[0]) is dict
+        and type(mat) is dict
+        and type(mat["g1"]) is list
+    )
+    recs.append({"injected": 999})
+    recs[0]["a"] = 999
+    mat["g1"].append(999)
+    mat["g2"] = [888]
+    isolated_worker = worker_yp.sec.records == [{"a": 1, "b": 2}]  # type: ignore[attr-defined]
+    isolated_pickled = node.grouped == {"g1": [10, 20]}
+    return (is_exact, isolated_worker, isolated_pickled, worker_yp.sec.records, node.grouped)  # type: ignore[attr-defined]
 
 
 def test_zero_filesystem_io_on_import(tmp_path: Path) -> None:
@@ -96,17 +118,21 @@ secrets:
     assert list(yp.priors) == [("alpha", 0.1), ("beta", 0.9)]  # type: ignore[arg-type]
     assert dict(yp.priors) == {"alpha": 0.1, "beta": 0.9}  # type: ignore[arg-type]
 
-    # Immutability on _FrozenNode and _FrozenDict
+    # Immutability on _FrozenNode and exact dict type with copy-on-read isolation
     assert isinstance(yp.model, _FrozenNode)  # type: ignore[attr-defined]
-    assert isinstance(yp.weights, _FrozenDict)  # type: ignore[attr-defined]
+    weights = yp.weights  # type: ignore[attr-defined]
+    assert type(weights) is dict
+    assert weights == {"a": 1, "b": 2}
     with pytest.raises(AttributeError):
         yp.model.name = "other"  # type: ignore[attr-defined]
     with pytest.raises(AttributeError):
         del yp.model.name  # type: ignore[attr-defined]
     with pytest.raises(TypeError):
         yp.model["name"] = "other"  # type: ignore[index]
-    with pytest.raises(TypeError):
-        yp.weights["a"] = 99  # type: ignore[index]
+    weights["a"] = 99
+    weights["new"] = 123
+    assert yp.weights == {"a": 1, "b": 2}  # type: ignore[attr-defined]
+    assert yp.weights is not weights  # type: ignore[attr-defined]
 
     # Missing attribute / key
     with pytest.raises(AttributeError):
@@ -217,7 +243,6 @@ def hook(event, args):
 
 sys.addaudithook(hook)
 import yamtype as yp
-from yamtype._runtime import _FrozenDict
 
 yp.check()
 opens_after_first_check = opens
@@ -225,10 +250,18 @@ assert opens_after_first_check >= 1, f"Expected config.yaml open on yp.check(), 
 
 os.chdir({str(other)!r})
 assert yp.model.lr == 0.01
-assert isinstance(yp.weights, _FrozenDict)
+w = yp.weights
+assert type(w) is dict
+assert w["a"] == 1
+w["a"] = 999
 assert yp.weights["a"] == 1
-assert isinstance(yp.nested_list[0], _FrozenDict)
-assert yp.nested_list[0]["a"] == 10
+nl = yp.nested_list
+assert type(nl) is list
+assert type(nl[0]) is dict
+assert nl[0]["a"] == 10
+nl[0]["a"] = 999
+nl.append({{"extra": 1}})
+assert yp.nested_list == [{{"a": 10}}]
 assert "<$STARTUP_API_KEY>" in repr(yp.secrets)
 assert "from-dotenv-secret" not in repr(yp.secrets)
 assert yp.secrets.api_key == "from-dotenv-secret"
@@ -260,18 +293,24 @@ assert opens > opens_after_first_check, (
         )
         assert proc.returncode == 0, f"root={root_val!r}: {proc.stderr}"
 
-    # 2. yp.check() with active overlay caches merged node & _FrozenDict across chdir
+    # 2. yp.check() with active overlay caches merged node & exact dict/list types across chdir
     script_overlay = f"""
 import os
 import yamtype as yp
-from yamtype._runtime import _FrozenDict
 
 yp.check()
 os.chdir({str(other)!r})
 assert yp.model.lr == 0.005
-assert isinstance(yp.weights, _FrozenDict)
+assert type(yp.weights) is dict
 assert yp.weights["a"] == 99
-assert isinstance(yp.nested_list[0], _FrozenDict)
+w = yp.weights
+w["a"] = -1
+assert yp.weights["a"] == 99
+assert type(yp.nested_list) is list
+assert type(yp.nested_list[0]) is dict
+assert yp.nested_list[0]["b"] == 20
+nl = yp.nested_list
+nl[0]["b"] = -1
 assert yp.nested_list[0]["b"] == 20
 assert yp.secrets.api_key == "from-dotenv-secret"
 """
@@ -359,7 +398,7 @@ except YamtypeError as exc:
     assert proc2.returncode == 0, proc2.stderr
 
 
-def test_nested_containers_recursive_frozen_dict_and_pickle(
+def test_nested_containers_exact_types_isolation_and_pickle(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     for via_check in (False, True):
@@ -377,6 +416,15 @@ matrix: !dict(str;dict(str;int))
     y: 20
   row2:
     z: 30
+grouped: !dict(str;list(int?))
+  g1: [1, null, 2]
+sec:
+  records: !list(dict(str;int))
+    - a: 1
+      b: 2
+  matrix: !dict(str;dict(str;int))
+    row1:
+      x: 10
 """,
             encoding="utf-8",
         )
@@ -388,43 +436,78 @@ matrix: !dict(str;dict(str;int))
 
         records = yp.records  # type: ignore[attr-defined]
         matrix = yp.matrix  # type: ignore[attr-defined]
+        grouped = yp.grouped  # type: ignore[attr-defined]
 
-        assert isinstance(records, tuple)
+        assert type(records) is list
         assert len(records) == 2
-        assert all(isinstance(item, _FrozenDict) for item in records)
+        assert all(type(item) is dict for item in records)
         assert records[0]["a"] == 1
         assert records[1]["c"] == 3
 
-        assert isinstance(matrix, _FrozenDict)
-        assert isinstance(matrix["row1"], _FrozenDict)
-        assert isinstance(matrix["row2"], _FrozenDict)
+        assert type(matrix) is dict
+        assert type(matrix["row1"]) is dict
+        assert type(matrix["row2"]) is dict
         assert matrix["row1"]["x"] == 10
         assert matrix["row2"]["z"] == 30
 
-        # Recursive immutability
-        with pytest.raises(TypeError):
-            records[0]["a"] = 99
-        with pytest.raises(TypeError):
-            del records[0]["a"]
-        with pytest.raises(TypeError):
-            matrix["row1"]["x"] = 99
-        with pytest.raises(TypeError):
-            matrix["row3"] = _FrozenDict({})
+        assert type(grouped) is dict
+        assert type(grouped["g1"]) is list
+        assert grouped["g1"] == [1, None, 2]
 
-        # Pickle across all protocols & deepcopy preserve recursive _FrozenDict
+        # Deep mutations on returned containers never affect cached config
+        records[0]["a"] = 999
+        del records[0]["b"]
+        records.append({"d": 4})
+        matrix["row1"]["x"] = 999
+        matrix["row3"] = {"w": 40}
+        grouped["g1"].append(999)
+        grouped["g2"] = [0]
+
+        assert yp.records == [{"a": 1, "b": 2}, {"c": 3}]  # type: ignore[attr-defined]
+        assert yp.matrix == {"row1": {"x": 10, "y": 20}, "row2": {"z": 30}}  # type: ignore[attr-defined]
+        assert yp.grouped == {"g1": [1, None, 2]}  # type: ignore[attr-defined]
+
+        # Pickle across all protocols & deepcopy preserve exact list/dict types and isolation
+        fresh_records = yp.records  # type: ignore[attr-defined]
+        fresh_matrix = yp.matrix  # type: ignore[attr-defined]
+        sec_node = yp.sec  # type: ignore[attr-defined]
         for proto in range(pickle.HIGHEST_PROTOCOL + 1):
-            rec_unp = pickle.loads(pickle.dumps(records, protocol=proto))
-            assert isinstance(rec_unp, tuple)
-            assert all(isinstance(item, _FrozenDict) for item in rec_unp)
-            assert rec_unp == records
+            rec_unp = pickle.loads(pickle.dumps(fresh_records, protocol=proto))
+            assert type(rec_unp) is list
+            assert all(type(item) is dict for item in rec_unp)
+            assert rec_unp == fresh_records
 
-            mat_unp = pickle.loads(pickle.dumps(matrix, protocol=proto))
-            assert isinstance(mat_unp, _FrozenDict)
-            assert isinstance(mat_unp["row1"], _FrozenDict)
-            assert mat_unp == matrix
+            mat_unp = pickle.loads(pickle.dumps(fresh_matrix, protocol=proto))
+            assert type(mat_unp) is dict
+            assert type(mat_unp["row1"]) is dict
+            assert mat_unp == fresh_matrix
 
-        assert copy.deepcopy(records) == records
-        assert copy.deepcopy(matrix) == matrix
+            sec_unp = pickle.loads(pickle.dumps(sec_node, protocol=proto))
+            assert isinstance(sec_unp, _FrozenNode)
+            assert sec_unp == sec_node
+            unp_rec = sec_unp.records
+            unp_mat = sec_unp.matrix
+            assert type(unp_rec) is list and type(unp_rec[0]) is dict
+            assert type(unp_mat) is dict and type(unp_mat["row1"]) is dict
+            unp_rec[0]["a"] = 777
+            unp_mat["row1"]["x"] = 777
+            assert sec_unp.records == [{"a": 1, "b": 2}]
+            assert sec_unp.matrix == {"row1": {"x": 10}}
+
+        assert copy.deepcopy(fresh_records) == fresh_records
+        assert copy.deepcopy(fresh_matrix) == fresh_matrix
+        sec_deep = copy.deepcopy(sec_node)
+        sec_shallow = copy.copy(sec_node)
+        for cloned in (sec_deep, sec_shallow):
+            assert cloned == sec_node
+            r_copy = cloned.records
+            m_copy = cloned.matrix
+            r_copy[0]["a"] = 888
+            m_copy["row1"]["x"] = 888
+            assert cloned.records == [{"a": 1, "b": 2}]
+            assert cloned.matrix == {"row1": {"x": 10}}
+            assert yp.sec.records == [{"a": 1, "b": 2}]  # type: ignore[attr-defined]
+            assert yp.sec.matrix == {"row1": {"x": 10}}  # type: ignore[attr-defined]
 
 
 def test_secret_safety_repr_pickle_deepcopy_and_subprocess_unpickle(
@@ -660,7 +743,6 @@ matrix: !dict(str;dict(str;int))
 import os
 import threading
 import yamtype as yp
-from yamtype._runtime import _FrozenDict
 
 barrier = threading.Barrier(16)
 results = []
@@ -672,9 +754,13 @@ def worker(idx):
         barrier.wait()
         if idx % 2 == 0:
             yp.check()
-        pair = (float(yp.model.lr), int(yp.model.workers), yp.matrix["row1"]["x"])
-        assert isinstance(yp.matrix, _FrozenDict)
-        assert isinstance(yp.matrix["row1"], _FrozenDict)
+        mat = yp.matrix
+        assert type(mat) is dict
+        assert type(mat["row1"]) is dict
+        pair = (float(yp.model.lr), int(yp.model.workers), mat["row1"]["x"])
+        mat["row1"]["x"] = -idx
+        mat["extra"] = {{"k": idx}}
+        assert yp.matrix["row1"]["x"] == 7
         with lock:
             results.append(pair)
     except BaseException as exc:
@@ -711,11 +797,17 @@ yp.check()
     assert proc.returncode == 0, proc.stderr
 
 
-def test_frozen_dict_and_node_full_protocol(
+def test_container_types_env_cell_and_node_full_protocol(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import yamtype._runtime as rt
     from yamtype._grammar import EnvSpec, StrSpec
     from yamtype._runtime import _EnvCell
+
+    assert not hasattr(rt, "_FrozenDict")
+    assert not hasattr(rt, "_make_frozen_dict")
+    assert not hasattr(rt, "_reconstruct_frozen_dict")
+    assert not hasattr(rt, "_export_frozen_dict")
 
     (tmp_path / "config.yaml").write_text(
         """!yamtype
@@ -734,27 +826,27 @@ sec2:
     monkeypatch.delenv("YAMTYPE_ENV", raising=False)
 
     w = yp.weights  # type: ignore[attr-defined]
-    assert isinstance(w, _FrozenDict)
+    assert type(w) is dict
     assert len(w) == 2
     assert w["a"] == 1
     assert list(w) == ["a", "b"]
     assert dict(w) == {"a": 1, "b": 2}
     assert w == {"a": 1, "b": 2}
     assert repr(w) == "{'a': 1, 'b': 2}"
-    with pytest.raises(AttributeError):
-        w.extra = 1  # type: ignore[attr-defined]
-    with pytest.raises(AttributeError):
-        del w.extra  # type: ignore[attr-defined]
-    with pytest.raises(TypeError):
-        del w["a"]  # type: ignore[attr-defined]
 
-    # Pickle & deepcopy on _FrozenDict
-    w_unp = pickle.loads(pickle.dumps(w))
-    assert isinstance(w_unp, _FrozenDict)
-    assert w_unp == w
-    assert copy.deepcopy(w) == w
+    # Mutating returned dict never affects subsequent reads
+    w["a"] = 999
+    del w["b"]
+    assert yp.weights == {"a": 1, "b": 2}  # type: ignore[attr-defined]
 
-    # _FrozenDict holding _EnvCell redacts repr, pickles safely, and resolves lazily
+    # Pickle & deepcopy on returned dict
+    w_fresh = yp.weights  # type: ignore[attr-defined]
+    w_unp = pickle.loads(pickle.dumps(w_fresh))
+    assert type(w_unp) is dict
+    assert w_unp == w_fresh
+    assert copy.deepcopy(w_fresh) == w_fresh
+
+    # _EnvCell slot layout, immutability, and reactivity
     assert "_has_resolved" not in _EnvCell.__slots__
     assert "_resolved_gen" not in _EnvCell.__slots__
     assert "_cache" in _EnvCell.__slots__
@@ -778,14 +870,28 @@ sec2:
     monkeypatch.delenv("NULLABLE_CELL_VAR", raising=False)
     assert null_cell.resolve() is None
 
-    fd_env: _FrozenDict[str, object] = _FrozenDict({"tok": cell})
-    assert secret not in repr(fd_env)
-    assert "<$DICT_SECRET_VAR>" in repr(fd_env)
-    assert fd_env["tok"] == secret
-    assert secret not in repr(fd_env)
-    blob = pickle.dumps(fd_env)
+    # _FrozenNode holding dict with _EnvCell redacts repr, pickles safely, and resolves lazily
+    node_with_dict_cell = _FrozenNode({"env_map": {"tok": cell}})
+    assert secret not in repr(node_with_dict_cell)
+    assert "<$DICT_SECRET_VAR>" in repr(node_with_dict_cell)
+    assert node_with_dict_cell.env_map == {"tok": secret}
+    assert secret not in repr(node_with_dict_cell)
+    blob = pickle.dumps(node_with_dict_cell)
     assert secret.encode("utf-8") not in blob
-    assert pickle.loads(blob)["tok"] == secret
+    unp_node = pickle.loads(blob)
+    assert unp_node == node_with_dict_cell
+    assert unp_node.env_map == {"tok": secret}
+
+    # Defensive snapshot on _FrozenNode construction: external mutation cannot taint node
+    ext_list: list[dict[str, int]] = [{"k": 1}]
+    ext_dict: dict[str, list[int]] = {"row": [10, 20]}
+    snap_node = _FrozenNode({"lst": ext_list, "dct": ext_dict})
+    ext_list[0]["k"] = 999
+    ext_list.append({"k": 2})
+    ext_dict["row"].append(30)
+    ext_dict["extra"] = [0]
+    assert snap_node.lst == [{"k": 1}]
+    assert snap_node.dct == {"row": [10, 20]}
 
     # _FrozenNode __dir__ and __eq__ edge cases
     assert dir(yp.sec1) == ["x"]  # type: ignore[attr-defined]
@@ -797,6 +903,10 @@ sec2:
     n1 = _FrozenNode({"s": c1})
     n2 = _FrozenNode({"s": c2})
     assert n1 != n2
+    assert _FrozenNode({"lst": [1, 2], "dct": {"a": [3]}}) == _FrozenNode(
+        {"lst": [1, 2], "dct": {"a": [3]}}
+    )
+    assert _FrozenNode({"lst": [1, 2]}) != _FrozenNode({"lst": [1, 3]})
 
     # Private module dunder attribute on yamtype raises AttributeError without loading config
     with pytest.raises(AttributeError):
@@ -1114,20 +1224,26 @@ def test_to_dict_nested_json_serializable_and_secret_safe(
         "unset_key": "<$TD_UNSET_SECRET>",
     }
 
-    # _FrozenDict passed directly to to_dict() exports cleanly without resolving _EnvCell
+    # dict / Mapping passed directly to to_dict() exports cleanly without resolving _EnvCell
+    from types import MappingProxyType
+
+    assert type(yp.model.int_map) is dict  # type: ignore[attr-defined]
+    assert type(yp.model.date_map) is dict  # type: ignore[attr-defined]
     assert yp.to_dict(yp.model.int_map) == {"1": "one"}  # type: ignore[attr-defined]
     assert yp.to_dict(yp.model.date_map) == {  # type: ignore[attr-defined]
         "2027-01-01": str((proj / "data" / "jan.csv").resolve())
     }
     cell = _EnvCell("DICT_NEVER_RESOLVE", EnvSpec(inner=StrSpec()), str(proj), True)
-    env_frozen_dict = _FrozenDict({"k": cell})
-    assert yp.to_dict(env_frozen_dict) == {"k": "<$DICT_NEVER_RESOLVE>"}
-    manual_node = _FrozenNode({"d": env_frozen_dict})
+    env_plain_dict = {"k": cell}
+    assert yp.to_dict(env_plain_dict) == {"k": "<$DICT_NEVER_RESOLVE>"}
+    assert yp.to_dict(MappingProxyType(env_plain_dict)) == {"k": "<$DICT_NEVER_RESOLVE>"}
+    manual_node = _FrozenNode({"d": env_plain_dict})
     assert yp.to_dict(manual_node) == {"d": {"k": "<$DICT_NEVER_RESOLVE>"}}
 
-    # Invalid argument raises TypeError
-    with pytest.raises(TypeError, match="config section"):
-        yp.to_dict(123)
+    # Invalid arguments raise TypeError
+    for bad_arg in (123, [1, 2], "not_a_dict"):
+        with pytest.raises(TypeError, match="config section"):
+            yp.to_dict(bad_arg)
 
     # Audit hook confirms to_dict() NEVER opens .env even when dotenv = true
     audit_script = """
@@ -2264,3 +2380,307 @@ assert opened == [], f"Unexpected I/O on private attr lookup: {opened}"
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
+
+
+def test_mutation_isolation_across_all_access_paths_fork_and_mp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from yamtype._loader import load_config_ir
+    from yamtype._runtime import _materialize_section
+
+    (tmp_path / "config.yaml").write_text(
+        """!yamtype
+top_list: !list(int) [1, 2, 3]
+top_dict: !dict(str;int)
+  k1: 10
+  k2: 20
+list:
+  val: !list(str) [alpha, beta]
+sec:
+  label: !str "a-long-non-interned-scalar-string-value-1234567890"
+  out_dir: !path data/out
+  tags: !list(str) [a, b]
+  records: !list(dict(str;int))
+    - a: 1
+      b: 2
+  matrix: !dict(str;dict(str;int))
+    row1:
+      x: 10
+      y: 20
+  grouped: !dict(str;list(int))
+    g1: [10, 20]
+  child:
+    nested_flag: !bool true
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("YAMTYPE_ROOT", str(tmp_path))
+    monkeypatch.delenv("YAMTYPE_ENV", raising=False)
+
+    # Section named `list` works cleanly at runtime
+    list_val = yp.list.val  # type: ignore[attr-defined]
+    assert type(list_val) is list
+    assert list_val == ["alpha", "beta"]
+    list_val.append("gamma")
+    assert yp.list.val == ["alpha", "beta"]  # type: ignore[attr-defined]
+
+    # Zero extra allocation for scalar leaves and child _FrozenNode sections
+    assert yp.sec.label is yp.sec.label  # type: ignore[attr-defined]
+    assert yp.sec.out_dir is yp.sec.out_dir  # type: ignore[attr-defined]
+    assert yp.sec.child is yp.sec.child  # type: ignore[attr-defined]
+
+    def _assert_unmodified() -> None:
+        assert yp.top_list == [1, 2, 3]  # type: ignore[attr-defined]
+        assert yp.top_dict == {"k1": 10, "k2": 20}  # type: ignore[attr-defined]
+        assert yp.sec.tags == ["a", "b"]  # type: ignore[attr-defined]
+        assert yp.sec.records == [{"a": 1, "b": 2}]  # type: ignore[attr-defined]
+        assert yp.sec.matrix == {"row1": {"x": 10, "y": 20}}  # type: ignore[attr-defined]
+        assert yp.sec.grouped == {"g1": [10, 20]}  # type: ignore[attr-defined]
+
+    # 1. Top-level yp.<key>
+    tl = yp.top_list  # type: ignore[attr-defined]
+    td = yp.top_dict  # type: ignore[attr-defined]
+    assert type(tl) is list and type(td) is dict
+    tl.append(4)
+    tl[0] = 999
+    tl.pop()
+    td["new"] = 99
+    td.pop("k1")
+    _assert_unmodified()
+
+    # 2. Section dot-access (_FrozenNode.__getattr__)
+    tags = yp.sec.tags  # type: ignore[attr-defined]
+    recs = yp.sec.records  # type: ignore[attr-defined]
+    mat = yp.sec.matrix  # type: ignore[attr-defined]
+    grp = yp.sec.grouped  # type: ignore[attr-defined]
+    tags.append("c")
+    tags[0] = "z"
+    recs[0]["a"] = 999
+    recs.append({"c": 3})
+    mat["row1"]["x"] = 999
+    mat["row2"] = {"z": 0}
+    grp["g1"].append(30)
+    grp["g2"] = [40]
+    _assert_unmodified()
+
+    # 3. Section indexing (_FrozenNode.__getitem__)
+    idx_recs = yp.sec["records"]  # type: ignore[index]
+    idx_mat = yp.sec["matrix"]  # type: ignore[index]
+    assert type(idx_recs) is list and type(idx_mat) is dict
+    idx_recs[0]["b"] = 999
+    idx_mat["row1"]["y"] = 999
+    _assert_unmodified()
+
+    # 4. Section iteration (_FrozenNode.__iter__)
+    for k, v in yp.sec:  # type: ignore[attr-defined]
+        if k == "records":
+            assert type(v) is list
+            v[0]["a"] = 111
+            v.append({"x": 1})
+        elif k == "matrix":
+            assert type(v) is dict
+            v["row1"]["x"] = 111
+        elif k == "grouped":
+            assert type(v) is dict
+            v["g1"].append(111)
+    _assert_unmodified()
+
+    # 5. dict(section)
+    as_dict = dict(yp.sec)  # type: ignore[arg-type]
+    as_dict["tags"].append("from_dict")
+    as_dict["records"][0]["a"] = 222
+    as_dict["matrix"]["row1"]["x"] = 222
+    as_dict["grouped"]["g1"].append(222)
+    _assert_unmodified()
+
+    # 6. {**section}, fn(**section), and d.update(section)
+    unpacked = {**yp.sec}  # type: ignore[attr-defined]
+    unpacked["records"][0]["a"] = 333
+    unpacked["matrix"]["row1"]["x"] = 333
+    _assert_unmodified()
+
+    def _mutate_kwargs(**kwargs: Any) -> None:
+        kwargs["tags"].append("from_kwargs")
+        kwargs["records"][0]["a"] = 444
+        kwargs["matrix"]["row1"]["x"] = 444
+        kwargs["grouped"]["g1"].append(444)
+
+    _mutate_kwargs(**yp.sec)  # type: ignore[attr-defined]
+    _assert_unmodified()
+
+    merged: dict[str, Any] = {}
+    merged.update(yp.sec)  # type: ignore[attr-defined]
+    merged["records"][0]["a"] = 555
+    _assert_unmodified()
+
+    # 7. Defensive snapshot in _materialize_section: mutating IR cannot taint materialized node
+    loaded = load_config_ir(root_env=str(tmp_path), env_name=None)
+    mat_root = _materialize_section(loaded.root, loaded.root_path, loaded.dotenv_setting)
+    for entry in loaded.root.entries:
+        if entry.name == "top_list":
+            assert isinstance(entry.value, list)
+            entry.value.append(999)
+        elif entry.name == "top_dict":
+            assert isinstance(entry.value, dict)
+            entry.value["tainted"] = 999
+    assert mat_root.top_list == [1, 2, 3]
+    assert mat_root.top_dict == {"k1": 10, "k2": 20}
+
+    # 8. Multiprocessing worker (spawn) verifies exact types & isolation on fresh & pickled nodes
+    ctx = multiprocessing.get_context("spawn")
+    with ctx.Pool(processes=1) as pool:
+        is_exact, iso_worker, iso_pickled, w_recs, w_grp = pool.apply(
+            _mp_verify_containers_and_isolation,
+            (yp.sec,),  # type: ignore[attr-defined]
+        )
+        assert is_exact is True
+        assert iso_worker is True
+        assert iso_pickled is True
+        assert w_recs == [{"a": 1, "b": 2}]
+        assert w_grp == {"g1": [10, 20]}
+    _assert_unmodified()
+
+    # 9. Post-fork isolation (POSIX)
+    if hasattr(os, "fork"):
+        fork_script = f"""
+import os, sys
+import yamtype as yp
+
+os.environ["YAMTYPE_ROOT"] = {str(tmp_path)!r}
+os.environ.pop("YAMTYPE_ENV", None)
+detached = yp.sec
+assert type(detached.records) is list and type(detached.records[0]) is dict
+
+pid = os.fork()
+if pid == 0:
+    try:
+        r = detached.records
+        assert type(r) is list and type(r[0]) is dict
+        r[0]["a"] = 777
+        r.append({{"z": 1}})
+        assert detached.records == [{{"a": 1, "b": 2}}]
+        m = yp.sec.matrix
+        assert type(m) is dict and type(m["row1"]) is dict
+        m["row1"]["x"] = 777
+        assert yp.sec.matrix == {{"row1": {{"x": 10, "y": 20}}}}
+        os._exit(0)
+    except BaseException as exc:
+        sys.stderr.write(f"child failed: {{exc!r}}\\n")
+        os._exit(1)
+else:
+    _, status = os.waitpid(pid, 0)
+    assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0
+    assert detached.records == [{{"a": 1, "b": 2}}]
+    assert yp.sec.matrix == {{"row1": {{"x": 10, "y": 20}}}}
+"""
+        proc = subprocess.run(
+            [sys.executable, "-c", fork_script],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+
+    # 10. Direct __reduce__() / __reduce_ex__() cannot leak live internal containers
+    _, (_, reduced_items, _) = yp.sec.__reduce__()  # type: ignore[attr-defined]
+    reduced_map = dict(reduced_items)
+    assert type(reduced_map["records"]) is list
+    reduced_map["records"][0]["a"] = 9999
+    reduced_map["matrix"]["row1"]["x"] = 9999
+    _assert_unmodified()
+
+
+def test_frozen_node_mapping_snapshot_eq_env_safety_and_deep_nesting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+    import traceback
+    from collections import UserDict
+    from types import MappingProxyType
+
+    from yamtype._grammar import EnvSpec, StrSpec
+    from yamtype._runtime import _EnvCell
+
+    # 1. Custom non-dict Mapping inputs are defensively snapshotted and normalized to dict
+    inner_list = [1, 2, 3]
+    proxy_node = _FrozenNode({"m": MappingProxyType({"inner": inner_list})})
+    inner_list.append(999)
+    got_proxy = proxy_node.m
+    assert type(got_proxy) is dict
+    assert got_proxy == {"inner": [1, 2, 3]}
+    got_proxy["inner"].append(888)
+    assert proxy_node.m == {"inner": [1, 2, 3]}
+
+    user_dict = UserDict({"inner": [10, 20]})
+    ud_node = _FrozenNode({"m": user_dict})
+    user_dict["inner"].append(777)
+    got_ud = ud_node.m
+    assert type(got_ud) is dict
+    assert got_ud == {"inner": [10, 20]}
+    got_ud["inner"].append(666)
+    assert ud_node.m == {"inner": [10, 20]}
+
+    # 2. _FrozenNode.__eq__ with _EnvCell inside containers & zero secret leak on error
+    spec = EnvSpec(inner=StrSpec(min_len=20), has_default=False, default=None, nullable=False)
+    cell_a = _EnvCell("EQ_NESTED_A", spec, str(tmp_path), False)
+    cell_a2 = _EnvCell("EQ_NESTED_A", spec, str(tmp_path), False)
+    cell_b = _EnvCell("EQ_NESTED_B", spec, str(tmp_path), False)
+
+    monkeypatch.delenv("EQ_NESTED_A", raising=False)
+    monkeypatch.delenv("EQ_NESTED_B", raising=False)
+    n_a = _FrozenNode({"items": [cell_a], "mp": {"k": cell_a}})
+    n_a2 = _FrozenNode({"items": [cell_a2], "mp": {"k": cell_a2}})
+    # Identity short-circuit: equal even when env var is unset
+    assert n_a == n_a2
+
+    secret_ok = "VALID_EQ_SECRET_CANARY_ALPHA_123456"
+    secret_bad = "BAD_SHORT_SECRET"
+    monkeypatch.setenv("EQ_NESTED_A", secret_ok)
+    monkeypatch.setenv("EQ_NESTED_B", secret_bad)
+    assert n_a == _FrozenNode({"items": [secret_ok], "mp": {"k": secret_ok}})
+
+    n_b = _FrozenNode({"items": [cell_b], "mp": {"k": cell_b}})
+    with pytest.raises(YamtypeError) as exc_info:
+        _ = n_a == n_b
+    inner_tb = exc_info.value.__traceback__.tb_next if exc_info.value.__traceback__ else None
+    assert inner_tb is not None
+    formatted = "".join(
+        traceback.TracebackException(
+            type(exc_info.value), exc_info.value, inner_tb, capture_locals=True
+        ).format()
+    )
+    assert secret_ok not in formatted
+    assert secret_bad not in formatted
+
+    # 3. Deep nesting near MAX_YAML_DEPTH preserves exact types, isolation, pickle, and to_dict
+    depth = 60
+    spec_tag = "!list(" + "list(" * (depth - 2) + "dict(str;int)" + ")" * (depth - 1)
+    val_yaml = "[" * (depth - 1) + "{a: 1}" + "]" * (depth - 1)
+    (tmp_path / "config.yaml").write_text(
+        f"!yamtype\ndeep: {spec_tag} {val_yaml}\n", encoding="utf-8"
+    )
+    monkeypatch.setenv("YAMTYPE_ROOT", str(tmp_path))
+    monkeypatch.delenv("YAMTYPE_ENV", raising=False)
+    yp.reload()
+
+    v1: Any = yp.deep  # type: ignore[attr-defined]
+    cur: Any = v1
+    for _ in range(depth - 1):
+        assert type(cur) is list
+        cur = cur[0]
+    assert type(cur) is dict and cur == {"a": 1}
+    cur["a"] = 999
+    cur["injected"] = 123
+
+    v2: Any = yp.deep  # type: ignore[attr-defined]
+    cur2: Any = v2
+    for _ in range(depth - 1):
+        assert type(cur2) is list
+        cur2 = cur2[0]
+    assert type(cur2) is dict and cur2 == {"a": 1}
+
+    assert pickle.loads(pickle.dumps(v2)) == v2
+    assert copy.deepcopy(v2) == v2
+    exported = yp.to_dict()
+    assert json.loads(json.dumps(exported)) == exported

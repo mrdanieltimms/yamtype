@@ -241,6 +241,11 @@ weights: !list(float(0.0;1.0);min=1;max=3)
 nested: !list(list(int))
   - [1, 2]
   - [3]
+records: !list(dict(str;int))
+  - a: 1
+matrix: !dict(str;dict(str;int))
+  row1:
+    x: 2
 headers: !dict(str;str;min=1;max=2)
   Content-Type: application/json
   X-Custom-Header: ok
@@ -250,10 +255,21 @@ scores: !dict(enum(us-east-1;eu-west-1);int(ge=0))
     )
     loaded = load_config_ir(root_env=str(tmp_path), env_name=None)
     vals = {e.name: e.value for e in loaded.root.entries}
-    assert vals["weights"] == (0.2, 0.8)
-    assert vals["nested"] == ((1, 2), (3,))
+    assert vals["weights"] == [0.2, 0.8]
+    assert type(vals["weights"]) is list
+    assert vals["nested"] == [[1, 2], [3]]
+    assert type(vals["nested"]) is list
+    assert all(type(item) is list for item in vals["nested"])
+    assert vals["records"] == [{"a": 1}]
+    assert type(vals["records"]) is list
+    assert type(vals["records"][0]) is dict
+    assert vals["matrix"] == {"row1": {"x": 2}}
+    assert type(vals["matrix"]) is dict
+    assert type(vals["matrix"]["row1"]) is dict
     assert vals["headers"] == {"Content-Type": "application/json", "X-Custom-Header": "ok"}
+    assert type(vals["headers"]) is dict
     assert vals["scores"] == {"us-east-1": 10}
+    assert type(vals["scores"]) is dict
 
     # Bounds failures
     _write_cfg(tmp_path, "xs: !list(int;min=2) [1]\nd: !dict(str;int;max=1)\n  a: 1\n  b: 2\n")

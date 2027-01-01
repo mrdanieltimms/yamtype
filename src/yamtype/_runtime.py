@@ -6,19 +6,16 @@ import sys
 import threading
 import warnings
 import weakref
-from collections.abc import Callable, Iterable, Iterator, KeysView, Mapping, Sequence
+from collections.abc import Callable, Iterator, KeysView, Mapping, Sequence
 from pathlib import Path
 from types import ModuleType
-from typing import TYPE_CHECKING, NamedTuple, NoReturn, TypeVar, cast
+from typing import TYPE_CHECKING, NamedTuple, NoReturn, cast
 
 from ._grammar import EnvSpec, YamtypeError, raise_yamtype_error
 
 if TYPE_CHECKING:
     from ._loader import SectionIR
     from ._validator import NodeContext
-
-K = TypeVar("K")
-V = TypeVar("V")
 
 _CACHE_MISS: object = object()
 
@@ -223,56 +220,52 @@ def _reconstruct_env_cell(
     )
 
 
-def _resolve_if_env(val: object) -> object:
-    if isinstance(val, _EnvCell):
-        return val.resolve()
+def _clone_value(val: object) -> object:
+    """Recursively snapshot mutable containers without resolving _EnvCell."""
+    if isinstance(val, list):
+        return [_clone_value(item) for item in cast(list[object], val)]
+    if isinstance(val, dict):
+        return {k: _clone_value(v) for k, v in cast(dict[object, object], val).items()}
+    if isinstance(val, Mapping):
+        return {k: _clone_value(v) for k, v in cast(Mapping[object, object], val).items()}
     return val
 
 
-class _FrozenDict(Mapping[K, V]):
-    """Immutable, picklable mapping returned for !dict(K;V) leaves."""
-
-    __slots__ = ("_data",)
-
-    def __init__(self, items: Mapping[K, V] | Iterable[tuple[K, V]]) -> None:
-        object.__setattr__(self, "_data", dict(items))
-
-    def __setattr__(self, name: str, value: object) -> NoReturn:
-        raise AttributeError("yamtype dicts are immutable")
-
-    def __delattr__(self, name: str) -> NoReturn:
-        raise AttributeError("yamtype dicts are immutable")
-
-    def __getitem__(self, key: K) -> V:
-        data: dict[K, V] = object.__getattribute__(self, "_data")
-        return cast(V, _resolve_if_env(data[key]))
-
-    def __iter__(self) -> Iterator[K]:
-        data: dict[K, V] = object.__getattribute__(self, "_data")
-        return iter(data)
-
-    def __len__(self) -> int:
-        data: dict[K, V] = object.__getattribute__(self, "_data")
-        return len(data)
-
-    def __repr__(self) -> str:
-        data: dict[K, V] = object.__getattribute__(self, "_data")
-        inner = ", ".join(f"{k!r}: {v!r}" for k, v in data.items())
-        return f"{{{inner}}}"
-
-    def __reduce__(
-        self,
-    ) -> tuple[object, tuple[tuple[tuple[K, V], ...]]]:
-        data: dict[K, V] = object.__getattribute__(self, "_data")
-        return (_reconstruct_frozen_dict, (tuple(data.items()),))
+def _materialize_value(val: object) -> object:
+    """Resolve _EnvCell and defensively clone mutable containers on every public read."""
+    if isinstance(val, _EnvCell):
+        return val.resolve()
+    if isinstance(val, list):
+        return [_materialize_value(item) for item in cast(list[object], val)]
+    if isinstance(val, dict):
+        return {k: _materialize_value(v) for k, v in cast(dict[object, object], val).items()}
+    return val
 
 
-def _reconstruct_frozen_dict(items: tuple[tuple[K, V], ...]) -> _FrozenDict[K, V]:
-    return _FrozenDict(items)
-
-
-def _make_frozen_dict(raw: dict[object, object]) -> _FrozenDict[object, object]:
-    return _FrozenDict(raw)
+def _values_equal(lv: object, rv: object) -> bool:
+    """Compare stored _FrozenNode field values without allocating container clones."""
+    if isinstance(lv, _EnvCell) and isinstance(rv, _EnvCell):
+        if lv.identity_tuple() == rv.identity_tuple():
+            return True
+        return bool(lv.resolve() == rv.resolve())
+    if isinstance(lv, _EnvCell) or isinstance(rv, _EnvCell):
+        return bool(
+            (lv.resolve() if isinstance(lv, _EnvCell) else lv)
+            == (rv.resolve() if isinstance(rv, _EnvCell) else rv)
+        )
+    if isinstance(lv, list) and isinstance(rv, list):
+        l_list = cast(list[object], lv)
+        r_list = cast(list[object], rv)
+        return len(l_list) == len(r_list) and all(
+            _values_equal(a, b) for a, b in zip(l_list, r_list, strict=True)
+        )
+    if isinstance(lv, dict) and isinstance(rv, dict):
+        l_dict = cast(dict[object, object], lv)
+        r_dict = cast(dict[object, object], rv)
+        return l_dict.keys() == r_dict.keys() and all(
+            _values_equal(l_dict[k], r_dict[k]) for k in l_dict
+        )
+    return bool(lv == rv)
 
 
 class _FrozenNode:
@@ -286,7 +279,7 @@ class _FrozenNode:
         path: str = "",
         env_vars: Mapping[str, str] | None = None,
     ) -> None:
-        object.__setattr__(self, "_data", dict(data))
+        object.__setattr__(self, "_data", {k: _clone_value(v) for k, v in data.items()})
         object.__setattr__(self, "_path", path)
         object.__setattr__(self, "_env_vars", dict(env_vars) if env_vars else {})
 
@@ -297,7 +290,7 @@ class _FrozenNode:
     def __getattr__(self, name: str) -> object:
         data: dict[str, object] = object.__getattribute__(self, "_data")
         if name in data:
-            return _resolve_if_env(data[name])
+            return _materialize_value(data[name])
         path: str = object.__getattribute__(self, "_path")
         section_label = f"section '{path}'" if path else "root config"
         raise AttributeError(f"yamtype {section_label} has no attribute {name!r}")
@@ -311,7 +304,7 @@ class _FrozenNode:
     def __iter__(self) -> Iterator[tuple[str, object]]:
         data: dict[str, object] = object.__getattribute__(self, "_data")
         for k, v in data.items():
-            yield k, _resolve_if_env(v)
+            yield k, _materialize_value(v)
 
     def __len__(self) -> int:
         data: dict[str, object] = object.__getattribute__(self, "_data")
@@ -319,7 +312,7 @@ class _FrozenNode:
 
     def __getitem__(self, key: str) -> object:
         data: dict[str, object] = object.__getattribute__(self, "_data")
-        return _resolve_if_env(data[key])
+        return _materialize_value(data[key])
 
     def __contains__(self, key: object) -> bool:
         data: dict[str, object] = object.__getattribute__(self, "_data")
@@ -345,16 +338,7 @@ class _FrozenNode:
         right: dict[str, object] = object.__getattribute__(other, "_data")
         if left.keys() != right.keys():
             return False
-        for k, lv in left.items():
-            rv = right[k]
-            if isinstance(lv, _EnvCell) and isinstance(rv, _EnvCell):
-                if lv.identity_tuple() == rv.identity_tuple():
-                    continue
-                if lv.resolve() != rv.resolve():
-                    return False
-            elif _resolve_if_env(lv) != _resolve_if_env(rv):
-                return False
-        return True
+        return all(_values_equal(lv, right[k]) for k, lv in left.items())
 
     def __reduce__(
         self,
@@ -365,7 +349,8 @@ class _FrozenNode:
         data: dict[str, object] = object.__getattribute__(self, "_data")
         path: str = object.__getattribute__(self, "_path")
         env_vars: dict[str, str] = object.__getattribute__(self, "_env_vars")
-        return (_reconstruct_frozen_node, (path, tuple(data.items()), tuple(env_vars.items())))
+        cloned_items = tuple((k, _clone_value(v)) for k, v in data.items())
+        return (_reconstruct_frozen_node, (path, cloned_items, tuple(env_vars.items())))
 
 
 def _reconstruct_frozen_node(
@@ -591,7 +576,6 @@ def _load_locked(cache_key: tuple[str | None, str | None], *, track_files: bool)
     loaded = load_config_ir(
         root_env=_root_env_for(cache_key[0]),
         env_name=cache_key[1],
-        mapping_factory=_make_frozen_dict,
     )
     return _store_locked(
         cache_key,
@@ -646,7 +630,7 @@ def get_top_level(name: str) -> object:
     root = _get_root_node()
     data: dict[str, object] = object.__getattribute__(root, "_data")
     if name in data:
-        return _resolve_if_env(data[name])
+        return _materialize_value(data[name])
     raise AttributeError(f"module 'yamtype' has no attribute {name!r}")
 
 
@@ -688,9 +672,8 @@ def export_key(key: object) -> str:
     return str(key)
 
 
-def _export_frozen_dict(mapping: _FrozenDict[object, object]) -> dict[str, object]:
-    raw_data: dict[object, object] = object.__getattribute__(cast(object, mapping), "_data")
-    return {export_key(k): _export_value(v) for k, v in raw_data.items()}
+def _export_mapping(mapping: Mapping[object, object]) -> dict[str, object]:
+    return {export_key(k): _export_value(v) for k, v in mapping.items()}
 
 
 def _export_value(val: object) -> object:
@@ -699,20 +682,17 @@ def _export_value(val: object) -> object:
         return f"<${var_name}>"
     if isinstance(val, _FrozenNode):
         return _export_node(val)
-    if isinstance(val, _FrozenDict):
-        return _export_frozen_dict(cast(_FrozenDict[object, object], val))
     if val is None or isinstance(val, (bool, int, float, str)):
         return val
     if isinstance(val, (dt.datetime, dt.date)):
         return val.isoformat()
     if isinstance(val, Path):
         return str(val)
-    if isinstance(val, (tuple, list)):
+    if isinstance(val, (list, tuple)):
         seq = cast(Sequence[object], val)
         return [_export_value(item) for item in seq]
     if isinstance(val, Mapping):
-        mapping = cast(Mapping[object, object], val)
-        return {export_key(k): _export_value(v) for k, v in mapping.items()}
+        return _export_mapping(cast(Mapping[object, object], val))
     return str(val)
 
 
@@ -734,8 +714,8 @@ def to_dict(section: object = None) -> dict[str, object]:
         return _export_node(_get_root_node())
     if isinstance(section, _FrozenNode):
         return _export_node(section)
-    if isinstance(section, _FrozenDict):
-        return _export_frozen_dict(cast(_FrozenDict[object, object], section))
+    if isinstance(section, Mapping):
+        return _export_mapping(cast(Mapping[object, object], section))
     raise TypeError(
         f"to_dict() expects a yamtype config section, config dict, or None, "
         f"got {type(section).__name__}"
@@ -755,7 +735,6 @@ def check(*, strict_env: bool = True, _stacklevel: int = 2) -> None:
         env_name=cache_key[1],
         strict_env=strict_env,
         check_all_overlays=False,
-        mapping_factory=_make_frozen_dict if cached is None else dict,
     )
     if result.diagnostics:
         raise_yamtype_error(result.diagnostics)

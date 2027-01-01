@@ -33,6 +33,7 @@ from builtins import (
     dict as _dict,
     float as _float,
     int as _int,
+    list as _list,
     object as _object,
     str as _str,
     tuple as _tuple,
@@ -40,7 +41,6 @@ from builtins import (
 from collections.abc import (
     Iterator as _iterator,
     KeysView as _keys_view,
-    Mapping as _mapping,
 )
 from pathlib import Path as _path
 from typing import Final as _final, Literal as _literal, overload as _overload
@@ -53,12 +53,12 @@ _RESERVED_STUB_NAMES: frozenset[str] = frozenset(
         "_dict",
         "_float",
         "_int",
+        "_list",
         "_object",
         "_str",
         "_tuple",
         "_iterator",
         "_keys_view",
-        "_mapping",
         "_path",
         "_final",
         "_literal",
@@ -158,10 +158,10 @@ def _render_type(spec: TagSpec) -> str:
     elif isinstance(spec, UrlSpec):
         base = "_str"
     elif isinstance(spec, ListSpec):
-        base = f"_tuple[{_render_type(spec.item)}, ...]"
+        base = f"_list[{_render_type(spec.item)}]"
     else:
         assert isinstance(spec, DictSpec)
-        base = f"_mapping[{_render_type(spec.key)}, {_render_type(spec.value)}]"
+        base = f"_dict[{_render_type(spec.key)}, {_render_type(spec.value)}]"
 
     return f"{base} | None" if spec.nullable else base
 

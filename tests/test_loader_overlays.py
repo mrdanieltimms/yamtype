@@ -333,8 +333,10 @@ app:
     assert vals["name"] == "base-app"
     assert vals["debug"] is False
     # Whole-leaf replacement for !list and !dict
-    assert vals["tags"] == ("prod-only",)
+    assert vals["tags"] == ["prod-only"]
+    assert type(vals["tags"]) is list
     assert vals["limits"] == {"cpu": 16}
+    assert type(vals["limits"]) is dict
     # Literal override for !env (not an env var name)
     assert vals["workers"] == 32
     assert vals["token"] is None
@@ -993,7 +995,8 @@ def test_discover_overlays_respects_excluded_parent_dirs_and_preserves_leaf_meta
     assert leaves["items"].source_file == "sub/app.prod.yaml"
     assert leaves["items"].source_line == 1
     assert leaves["items"].overridden is True
-    assert leaves["items"].value == (10, 20)
+    assert leaves["items"].value == [10, 20]
+    assert type(leaves["items"].value) is list
 
     assert leaves["secret"].base_file == "sub/app.yaml"
     assert leaves["secret"].base_line == 4

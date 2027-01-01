@@ -302,8 +302,8 @@ def _format_human_value(
         )
     if isinstance(val, str):
         return _escape_and_truncate(val, ellipsis=eff_ellipsis, quote=True, encoding=norm_encoding)
-    if isinstance(val, tuple):
-        items = cast(tuple[object, ...], val)
+    if isinstance(val, (list, tuple)):
+        items = cast(Sequence[object], val)
         preview = [
             _format_human_value(
                 item,
@@ -317,8 +317,8 @@ def _format_human_value(
         return _format_collection_human(
             preview,
             len(items),
-            open_ch="(",
-            close_ch=")",
+            open_ch="[",
+            close_ch="]",
             singular="item",
             plural="items",
             nested_limit=3,

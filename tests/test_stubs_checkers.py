@@ -311,7 +311,6 @@ priors:
 
     (work / "valid_usage.py").write_text(
         """
-from collections.abc import Mapping
 import yamtype as yp
 
 yp.check()
@@ -324,8 +323,14 @@ score: float = fit(yp.model)
 name: str = yp.model.name
 thresh: float = yp.model["threshold"]
 layers: int = yp.model["layers"]
-tags: tuple[str, ...] = yp.model.tags
-meta: Mapping[str, int] = yp.model.meta
+tags: list[str] = yp.model.tags
+meta: dict[str, int] = yp.model.meta
+tags_idx: list[str] = yp.model["tags"]
+meta_idx: dict[str, int] = yp.model["meta"]
+tags.append("extra")
+meta["extra"] = 1
+tags_idx.append("other")
+meta_idx["other"] = 2
 note: str | None = yp.model.note
 workers: int = yp.model.workers
 
@@ -345,6 +350,26 @@ present: bool = "alpha" in yp.priors
     valid_results = _run_checkers(work, venv_dir, vpy, "valid_usage.py")
     for checker, (rc, out) in valid_results.items():
         assert rc == 0, f"{checker} failed on valid_usage.py:\n{out}"
+
+    valid_strict = _run_checkers(work, venv_dir, vpy, "valid_usage.py", strict=True)
+    for checker, (rc, out) in valid_strict.items():
+        assert rc == 0, f"{checker} failed on valid_usage.py (strict):\n{out}"
+
+    stub_text = (pkg_dir / "__init__.pyi").read_text(encoding="utf-8")
+    assert "list as _list" in stub_text
+    assert "Mapping as _mapping" not in stub_text
+    assert "tags: _final[_list[_str]]" in stub_text
+    assert "meta: _final[_dict[_str, _int]]" in stub_text
+
+    # Wrong container types must fail in all 3 checkers (including tuple where list is expected)
+    for filename, code in (
+        ("bad_tuple_list.py", "import yamtype as yp\nbad: tuple[str, ...] = yp.model.tags\n"),
+        ("bad_list_elem.py", "import yamtype as yp\nbad: list[int] = yp.model.tags\n"),
+        ("bad_dict_val.py", "import yamtype as yp\nbad: dict[str, str] = yp.model.meta\n"),
+    ):
+        (work / filename).write_text(code, encoding="utf-8")
+        for checker, (rc, out) in _run_checkers(work, venv_dir, vpy, filename, strict=True).items():
+            assert rc != 0, f"{checker} should fail on {filename}, got:\n{out}"
 
     # Wrong type assignment must fail in all 3 checkers
     (work / "bad_type.py").write_text(
@@ -473,14 +498,13 @@ empty_sec: {}
 
     (work / "strict_user.py").write_text(
         """
-from collections.abc import Mapping
 import yamtype as yp
 
 g: float = yp.café.größe
 non_bmp_item: int = yp.café["\U00020000"]
 s: str = yp.tricky.self
 k: int = yp.tricky.key
-n: Mapping[str, tuple[int | None, ...] | None] = yp.tricky.nested
+n: dict[str, list[int | None] | None] = yp.tricky.nested
 empty_dict: dict[str, object] = dict(yp.empty_sec)
 
 def use_section(cfg: "yp._Tricky") -> str:
@@ -524,6 +548,10 @@ float:
   val: !float 3.14
 object:
   val: !str obj
+list:
+  val: !list(int) [1, 2]
+  list: !list(str) [a, b]
+  after_list: !list(int) [3, 4]
 tuple:
   val: !list(int) [1, 2]
 dict:
@@ -552,7 +580,6 @@ a:
 
     (work / "valid_edge.py").write_text(
         """
-from collections.abc import Mapping
 import yamtype as yp
 
 t_match: str = yp.type.match
@@ -565,17 +592,24 @@ i_val: int = yp.int.val
 b_val: bool = yp.bool.val
 f_val: float = yp.float.val
 o_val: str = yp.object.val
-tup_val: tuple[int, ...] = yp.tuple.val
-d_val: Mapping[str, int] = yp.dict.val
+list_val: list[int] = yp.list.val
+list_field: list[str] = yp.list.list
+list_after: list[int] = yp.list.after_list
+tup_val: list[int] = yp.tuple.val
+d_val: dict[str, int] = yp.dict.val
+
+def use_list_section(sec: "yp._List") -> list[int]:
+    return sec.val
 
 def use_train_model(m: "yp._TrainModel") -> tuple[float, int, int]:
-    recs: tuple[Mapping[str, int], ...] = m.records
-    mat: Mapping[str, Mapping[str, int]] = m.matrix
+    recs: list[dict[str, int]] = m.records
+    mat: dict[str, dict[str, int]] = m.matrix
     return (m.lr, recs[0]["a"], mat["row1"]["x"])
 
 def use_disambiguated(first: "yp._ABC", second: "yp._ABC2") -> tuple[int, str]:
     return (first.x, second.y)
 
+r0: list[int] = use_list_section(yp.list)
 r1: tuple[float, int, int] = use_train_model(yp.train.model)
 r2: tuple[int, str] = use_disambiguated(yp.a_b.c, yp.a.b_c)
 """,
@@ -587,7 +621,8 @@ r2: tuple[int, str] = use_disambiguated(yp.a_b.c, yp.a.b_c)
     ).items():
         assert rc == 0, f"{checker} failed on valid_edge.py:\n{out}"
 
-    # Verify strict checkers reject wrong nested container types & swapped disambiguated sections
+    # Verify strict checkers reject wrong nested container types, Final reassignment,
+    # tuple mismatch, and swapped disambiguated sections
     (work / "bad_nested_type.py").write_text(
         'import yamtype as yp\nbad: str = yp.train.model.matrix["row1"]["x"]\n',
         encoding="utf-8",
@@ -597,14 +632,32 @@ r2: tuple[int, str] = use_disambiguated(yp.a_b.c, yp.a.b_c)
     ).items():
         assert rc != 0, f"{checker} should fail on bad_nested_type.py:\n{out}"
 
-    (work / "bad_nested_mutate.py").write_text(
-        'import yamtype as yp\nyp.train.model.records[0]["a"] = 5\n',
+    (work / "bad_nested_reassign.py").write_text(
+        "import yamtype as yp\nyp.train.model.records = []\n",
         encoding="utf-8",
     )
     for checker, (rc, out) in _run_checkers(
-        work, venv_dir, vpy, "bad_nested_mutate.py", strict=True
+        work, venv_dir, vpy, "bad_nested_reassign.py", strict=True
     ).items():
-        assert rc != 0, f"{checker} should fail on bad_nested_mutate.py:\n{out}"
+        assert rc != 0, f"{checker} should fail on bad_nested_reassign.py:\n{out}"
+
+    (work / "bad_nested_tuple.py").write_text(
+        "import yamtype as yp\nbad: tuple[dict[str, int], ...] = yp.train.model.records\n",
+        encoding="utf-8",
+    )
+    for checker, (rc, out) in _run_checkers(
+        work, venv_dir, vpy, "bad_nested_tuple.py", strict=True
+    ).items():
+        assert rc != 0, f"{checker} should fail on bad_nested_tuple.py:\n{out}"
+
+    (work / "bad_nested_val_type.py").write_text(
+        'import yamtype as yp\nyp.train.model.records[0]["a"] = "not_an_int"\n',
+        encoding="utf-8",
+    )
+    for checker, (rc, out) in _run_checkers(
+        work, venv_dir, vpy, "bad_nested_val_type.py", strict=True
+    ).items():
+        assert rc != 0, f"{checker} should fail on bad_nested_val_type.py:\n{out}"
 
     (work / "bad_disambiguated.py").write_text(
         'import yamtype as yp\ndef f(x: "yp._ABC") -> int:\n    return x.x\nf(yp.a.b_c)\n',
@@ -779,7 +832,7 @@ import yamtype as yp
 b: bool = yp.bogof
 lr: float = yp.model.lr
 disc: float = yp.promos.max_discount
-tiers: tuple[str, ...] = yp.promos.tiers
+tiers: list[str] = yp.promos.tiers
 ep: str = yp.io.endpoint
 
 def use_promos(p: "yp._Promos") -> float:

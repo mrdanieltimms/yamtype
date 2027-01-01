@@ -3,7 +3,7 @@ from __future__ import annotations
 import keyword
 import os
 import unicodedata
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import NamedTuple
 
@@ -371,7 +371,6 @@ def _parse_base_section(
     rel_file: str,
     explicit_tags: Mapping[int, str],
     diagnostics: list[Diagnostic],
-    mapping_factory: Callable[[dict[object, object]], object],
     top_key_positions: dict[str, tuple[int | None, int | None]] | None = None,
     depth: int = 0,
 ) -> SectionIR:
@@ -465,7 +464,6 @@ def _parse_base_section(
                     rel_file=rel_file,
                     explicit_tags=explicit_tags,
                     diagnostics=diagnostics,
-                    mapping_factory=mapping_factory,
                     depth=depth + 1,
                 )
                 source_loc = f"{rel_file}:{k_line}" if k_line is not None else rel_file
@@ -540,7 +538,6 @@ def _parse_base_section(
             explicit_tags=explicit_tags,
             in_overlay=False,
             diagnostics=diagnostics,
-            mapping_factory=mapping_factory,
             check_self_tag=False,
         )
         entries.append(
@@ -629,7 +626,6 @@ def _merge_overlay_section(
     base_rel_path: str,
     explicit_tags: Mapping[int, str],
     diagnostics: list[Diagnostic],
-    mapping_factory: Callable[[dict[object, object]], object],
     depth: int = 0,
 ) -> SectionIR:
     if depth > MAX_YAML_DEPTH:
@@ -764,7 +760,6 @@ def _merge_overlay_section(
                 base_rel_path=base_rel_path,
                 explicit_tags=explicit_tags,
                 diagnostics=diagnostics,
-                mapping_factory=mapping_factory,
                 depth=depth + 1,
             )
         else:
@@ -783,7 +778,6 @@ def _merge_overlay_section(
                 explicit_tags=explicit_tags,
                 in_overlay=True,
                 diagnostics=diagnostics,
-                mapping_factory=mapping_factory,
                 check_self_tag=False,
                 redact_var=base_entry.env_var,
             )
@@ -802,8 +796,6 @@ def _merge_overlay_section(
 def _load_base_file(
     config_file: Path,
     config_root: Path,
-    *,
-    mapping_factory: Callable[[dict[object, object]], object] = dict,
 ) -> tuple[_ParsedBaseFile | None, list[Diagnostic]]:
     text, read_err = read_yaml_text(config_file, config_root)
     if read_err is not None or text is None:
@@ -875,7 +867,6 @@ def _load_base_file(
             rel_file=rel_posix,
             explicit_tags=explicit_tags,
             diagnostics=diagnostics,
-            mapping_factory=mapping_factory,
         )
         section = section._replace(doc=header_doc, source=header_source)
         return (
@@ -900,7 +891,6 @@ def _load_base_file(
         rel_file=rel_posix,
         explicit_tags=explicit_tags,
         diagnostics=diagnostics,
-        mapping_factory=mapping_factory,
         top_key_positions=top_key_positions,
     )
     return (
@@ -988,7 +978,6 @@ def _apply_overlay_file(
     config_root: Path,
     *,
     base_rel_path: str,
-    mapping_factory: Callable[[dict[object, object]], object] = dict,
 ) -> tuple[SectionIR, list[Diagnostic]]:
     text, read_err = read_yaml_text(overlay_path, config_root)
     if read_err is not None or text is None:
@@ -1044,14 +1033,12 @@ def _apply_overlay_file(
         base_rel_path=base_rel_path,
         explicit_tags=explicit_tags,
         diagnostics=diagnostics,
-        mapping_factory=mapping_factory,
     )
     return merged, diagnostics
 
 
 def _discover_and_parse_base_files(
     root_env: str | UseEnvironType | None,
-    mapping_factory: Callable[[dict[object, object]], object],
 ) -> tuple[
     Path,
     ProjectSettings,
@@ -1100,7 +1087,6 @@ def _discover_and_parse_base_files(
         parsed, file_diags = _load_base_file(
             base_path,
             config_root,
-            mapping_factory=mapping_factory,
         )
         diagnostics.extend(file_diags)
         if parsed is not None:
@@ -1123,7 +1109,6 @@ def load_config_ir(
     env_name: str | UseEnvironType | None = USE_ENVIRON,
     env_source: EnvSource = "YAMTYPE_ENV",
     ignore_overlay: bool = False,
-    mapping_factory: Callable[[dict[object, object]], object] = dict,
 ) -> LoadedConfigIR:
     """Discover and load !yamtype YAML files (plus optional active overlays) into a validated IR."""
     (
@@ -1134,10 +1119,7 @@ def load_config_ir(
         _skipped_subprojects,
         parsed_files,
         diagnostics,
-    ) = _discover_and_parse_base_files(
-        root_env,
-        mapping_factory,
-    )
+    ) = _discover_and_parse_base_files(root_env)
 
     _find_cross_file_collisions(parsed_files, diagnostics)
     if diagnostics:
@@ -1173,7 +1155,6 @@ def load_config_ir(
                 ov_path,
                 config_root,
                 base_rel_path=parsed.rel_path,
-                mapping_factory=mapping_factory,
             )
             ov_diags.extend(file_ov_diags)
             sections_by_path[parsed.path] = updated
@@ -1238,7 +1219,6 @@ def check_project(
     ignore_overlay: bool = False,
     strict_env: bool = False,
     check_all_overlays: bool = True,
-    mapping_factory: Callable[[dict[object, object]], object] = dict,
 ) -> CheckResult:
     """Validate discovered !yamtype files, sibling overlays (or active overlays), and !env vars."""
     (
@@ -1249,10 +1229,7 @@ def check_project(
         skipped_subprojects,
         parsed_files,
         diagnostics,
-    ) = _discover_and_parse_base_files(
-        root_env,
-        mapping_factory,
-    )
+    ) = _discover_and_parse_base_files(root_env)
 
     active_env = resolve_active_env_arg(env_name, ignore_overlay=ignore_overlay)
     check_env_allowlist = (
@@ -1319,7 +1296,6 @@ def check_project(
                 ov_path,
                 config_root,
                 base_rel_path=parsed.rel_path,
-                mapping_factory=mapping_factory if is_active else dict,
             )
             diagnostics.extend(ov_diags)
             if is_active:

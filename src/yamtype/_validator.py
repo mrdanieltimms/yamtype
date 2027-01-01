@@ -5,7 +5,7 @@ import hashlib
 import math
 import os
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from pathlib import Path
 from typing import NamedTuple, cast
 from urllib.parse import SplitResult, urlsplit
@@ -579,7 +579,6 @@ def validate_yaml_node(
     explicit_tags: Mapping[int, str],
     in_overlay: bool,
     diagnostics: list[Diagnostic],
-    mapping_factory: Callable[[dict[object, object]], object] = dict,
     check_self_tag: bool = False,
     redact_var: str | None = None,
 ) -> object:
@@ -642,7 +641,6 @@ def validate_yaml_node(
             explicit_tags=explicit_tags,
             in_overlay=in_overlay,
             diagnostics=diagnostics,
-            mapping_factory=mapping_factory,
             check_self_tag=False,
             redact_var=redact_var,
         )
@@ -698,11 +696,10 @@ def validate_yaml_node(
                     explicit_tags=explicit_tags,
                     in_overlay=in_overlay,
                     diagnostics=diagnostics,
-                    mapping_factory=mapping_factory,
                     check_self_tag=True,
                 )
             )
-        return tuple(out_items)
+        return out_items
 
     if isinstance(spec, DictSpec):
         if not isinstance(node, MappingNode):
@@ -751,7 +748,6 @@ def validate_yaml_node(
                 explicit_tags=explicit_tags,
                 in_overlay=in_overlay,
                 diagnostics=diagnostics,
-                mapping_factory=mapping_factory,
                 check_self_tag=True,
             )
             if len(diagnostics) > before_k:
@@ -787,7 +783,6 @@ def validate_yaml_node(
                 explicit_tags=explicit_tags,
                 in_overlay=in_overlay,
                 diagnostics=diagnostics,
-                mapping_factory=mapping_factory,
                 check_self_tag=True,
             )
             out_dict[coerced_k] = coerced_v
@@ -796,7 +791,7 @@ def validate_yaml_node(
             _fail(f"Dict has {len(out_dict)} entries, expected >= {spec.min_len}")
         if spec.max_len is not None and len(out_dict) > spec.max_len:
             _fail(f"Dict has {len(out_dict)} entries, expected <= {spec.max_len}")
-        return mapping_factory(out_dict)
+        return out_dict
 
     # ScalarSpec
     if not isinstance(node, ScalarNode):

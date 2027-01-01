@@ -64,7 +64,7 @@ pip install yamtype
 * **Bare `!yamtype`** mounts top-level keys directly onto `yp.*`.
 * **`!yamtype(<name>)`** mounts the file under `yp.<name>.*` (filenames never affect Python imports).
 
-Flat root mount (`config.yaml` → `yp.pipeline.*`, `yp.timeouts.*`, `yp.runtime.*`):
+Flat root mount (`config.yaml` → `yp.pipeline.*`, `yp.runtime.*`):
 
 ```yaml
 !yamtype
@@ -81,10 +81,6 @@ pipeline:
     cpu: 4
     mem_gb: 16
   note: !str? null
-
-timeouts:
-  connect: !float(0.5;60.0) 5.0
-  read: !float(0.5;300.0) 30.0
 
 runtime:
   workers: !env(int(1;64);default=4) MAX_WORKERS
@@ -120,15 +116,12 @@ import yamtype as yp
 # (requires API_KEY in env, or pass strict_env=False)
 yp.check()
 
-# Typed dot-access, indexing, dict() conversion, **unpacking, and iteration
 threshold: float = yp.pipeline.threshold
-batch_size: int = yp.pipeline["batch_size"]
+batch_size: int = yp.pipeline.batch_size
+tags: list[str] = yp.pipeline.tags
+resources: dict[str, int] = yp.pipeline.resources
 max_gb: float = yp.cache.max_gb
-timeouts: dict[str, float] = dict(yp.timeouts)
-merged: dict[str, float] = {**yp.timeouts}
-
-for name, seconds in yp.timeouts:
-    print(name, seconds)
+workers: int = yp.runtime.workers
 ```
 
 ```bash
@@ -154,8 +147,8 @@ YAML 1.2 tags forbid spaces and flow characters (`, [ ] { }`). Separate tag para
 | `!datetime` | — | `datetime.datetime` | `datetime.datetime` | ISO-8601 date and time (`T` or space required; `Z` becomes `+00:00`). |
 | `!path` | `exists` (optional) | `pathlib.Path` | `pathlib.Path` | Relative paths resolve against the project root. |
 | `!url` | — | `str` | `str` | Validates `http`/`https` scheme and non-empty host. |
-| `!list(T)` | `min=N`, `max=N`; nested `T` allowed | `tuple[T, ...]` | `tuple[T, ...]` | Immutable tuple (e.g. `!list(float(0.0;1.0);min=1)`). |
-| `!dict(K;V)` | `min=N`, `max=N`; nested `K`, `V` allowed | `Mapping[K, V]` (immutable) | `Mapping[K, V]` | Immutable, picklable mapping (e.g. `!dict(str;int(ge=0))`). |
+| `!list(T)` | `min=N`, `max=N`; nested `T` allowed | `list[T]` | `list[T]` | Returns a fresh `list` copy on read so cached config stays immutable (e.g. `!list(float(0.0;1.0);min=1)`). |
+| `!dict(K;V)` | `min=N`, `max=N`; nested `K`, `V` allowed | `dict[K, V]` | `dict[K, V]` | Returns a fresh `dict` copy on read so cached config stays immutable (e.g. `!dict(str;int(ge=0))`). |
 | `!env` | Optional inner type & `default=X` | Inner type (default `str`) | Inner type | Reads an env var (`!env(int(1;64);default=4) MAX_WORKERS`). Rejects `""` by default (use `!env(str(min=0))` to allow empty). `default=` is percent-decoded (e.g. `%20` for spaces, `%3B` for `;`; preserved verbatim for `url`). |
 | `<tag>?` | Trailing `?` with no space | `T \| None` | `T \| None` | Accepts plain unquoted `null` or `~` (or an unset var for `!env(...)?`). |
 

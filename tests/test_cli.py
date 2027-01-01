@@ -408,8 +408,8 @@ def test_cli_tree_multifile_env_masking_overlays_and_json_types(tmp_path: Path) 
     assert "<$DEBUG_TAG>" in res_base.stdout
     assert "config.yaml:12" in res_base.stdout
     assert "src/forecasting/model.yaml:3" in res_base.stdout
-    assert "(0.1, 0.5, 0.9)" in res_base.stdout
-    assert "(12 items)" in res_base.stdout
+    assert "[0.1, 0.5, 0.9]" in res_base.stdout
+    assert "[12 items]" in res_base.stdout
     assert "{web: 500, app: 1000, …}" in res_base.stdout
     assert "src/pricing/promos.yaml:2" in res_base.stdout
     # Long tags & strings truncated cleanly with ellipsis in human mode
@@ -678,9 +678,9 @@ def test_tree_formatting_edge_cases_collections_escaping_and_root_display(tmp_pa
     # Human rendering from parent dir ("nested/proj") and unrelated dir (abs POSIX path)
     human_parent = format_tree_human(loaded, cwd=tmp_path)
     assert human_parent.startswith("yamtype tree (root: nested/proj, env: base, files: 1)")
-    assert "()" in human_parent
+    assert "[]" in human_parent
     assert "{}" in human_parent
-    assert "((4 items), (4 items))" in human_parent
+    assert "[[4 items], [4 items]]" in human_parent
     assert "{12 entries}" in human_parent
     assert '{"hello world": 1, "a:b": 2}' in human_parent
     assert '{true: "yes", false: "no"}' in human_parent
@@ -753,8 +753,8 @@ def test_tree_control_chars_singular_collections_and_ascii_stdout(tmp_path: Path
     assert f"{'a' * 26}…" in res_utf8.stdout
     assert f"{'a' * 26}\\…" not in res_utf8.stdout
     assert "{1 entry}" in res_utf8.stdout
-    assert "(1 item)" in res_utf8.stdout
-    assert '("short", …)' in res_utf8.stdout
+    assert "[1 item]" in res_utf8.stdout
+    assert '["short", …]' in res_utf8.stdout
     rows = [ln for ln in res_utf8.stdout.splitlines()[2:] if ln.strip()]
     assert len(rows) == 9
     assert all(ln.startswith("yp.") for ln in rows)
@@ -765,7 +765,7 @@ def test_tree_control_chars_singular_collections_and_ascii_stdout(tmp_path: Path
     assert res_ascii.returncode == 0, res_ascii.stderr
     assert "…" not in res_ascii.stdout
     assert '"aaaaaaaaaaaaaaaaaaaaaaaa..."' in res_ascii.stdout
-    assert '("short", ...)' in res_ascii.stdout
+    assert '["short", ...]' in res_ascii.stdout
     assert "...)? " in res_ascii.stdout
 
 
@@ -867,11 +867,19 @@ def test_tree_non_ascii_on_ascii_and_cp1252_stdout_and_e012_env_source(tmp_path:
     assert _truncate_tag("ü", encoding="no-such-codec-xyz") == "\\u00fc"
     assert (
         _format_human_value(
+            ["short", "a_very_long_second_element_that_overflows_32"],
+            proj,
+            encoding="ascii",
+        )
+        == '["short", ...]'
+    )
+    assert (
+        _format_human_value(
             ("short", "a_very_long_second_element_that_overflows_32"),
             proj,
             encoding="ascii",
         )
-        == '("short", ...)'
+        == '["short", ...]'
     )
 
     # Unresolved symlinked root_path still formats !path values relative to root
