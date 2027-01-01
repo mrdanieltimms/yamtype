@@ -19,6 +19,16 @@ from ._discovery import (
     EnvSource as EnvSource,
 )
 from ._discovery import (
+    NearMissHeader,
+    discover_yamtype_files_detailed,
+    rel_posix_under_root,
+    resolve_active_env_arg,
+    resolve_active_overlays,
+    scan_overlays_by_base,
+    stream_has_yamtype_header,
+    validate_include_paths,
+)
+from ._discovery import (
     UseEnvironType as UseEnvironType,
 )
 from ._discovery import (
@@ -32,13 +42,6 @@ from ._discovery import (
 )
 from ._discovery import (
     find_config_root as find_config_root,
-)
-from ._discovery import (
-    rel_posix_under_root,
-    resolve_active_env_arg,
-    resolve_active_overlays,
-    scan_overlays_by_base,
-    stream_has_yamtype_header,
 )
 from ._env import (
     EMPTY_ENV_MAP,
@@ -152,6 +155,8 @@ class CheckResult(NamedTuple):
     diagnostics: tuple[Diagnostic, ...]
     dotenv_setting: bool | str = False
     active_root: SectionIR | None = None
+    warnings: tuple[Diagnostic, ...] = ()
+    active_env: str | None = None
 
 
 class _ParsedBaseFile(NamedTuple):
@@ -162,6 +167,13 @@ class _ParsedBaseFile(NamedTuple):
     mount_name: str | None
     section: SectionIR
     top_key_positions: Mapping[str, tuple[int | None, int | None]]
+
+
+_RESERVED_TOP_LEVEL_API: Mapping[str, str] = {
+    "check": "yamtype.check()",
+    "reload": "yamtype.reload()",
+    "to_dict": "yamtype.to_dict()",
+}
 
 
 def _validate_identifier_name(
@@ -197,8 +209,10 @@ def _validate_identifier_name(
     if name == "keys":
         return _e004(f"Invalid {kind} 'keys': reserved to preserve dict(section) iteration")
 
-    if is_top_level and name == "check":
-        return _e004(f"Invalid top-level {kind} 'check': reserved for yamtype.check()")
+    if is_top_level and name in _RESERVED_TOP_LEVEL_API:
+        return _e004(
+            f"Invalid top-level {kind} {name!r}: reserved for {_RESERVED_TOP_LEVEL_API[name]}"
+        )
 
     return None
 
@@ -1036,14 +1050,39 @@ def _apply_overlay_file(
 def _discover_and_parse_base_files(
     root_env: str | UseEnvironType | None,
     mapping_factory: Callable[[dict[object, object]], object],
-) -> tuple[Path, ProjectSettings, tuple[Path, ...], list[_ParsedBaseFile], list[Diagnostic]]:
+) -> tuple[
+    Path,
+    ProjectSettings,
+    tuple[Path, ...],
+    tuple[NearMissHeader, ...],
+    list[_ParsedBaseFile],
+    list[Diagnostic],
+]:
     config_root = find_config_root(root_env)
     settings = load_project_settings(config_root)
     parse_dotenv_env_flag()
 
-    base_files = discover_yamtype_files(config_root, exclude=settings.exclude)
+    if settings.include is not None:
+        include_diags = validate_include_paths(config_root, settings.include)
+        if include_diags:
+            raise YamtypeError(tuple(include_diags))
+
+    discovery = discover_yamtype_files_detailed(
+        config_root,
+        exclude=settings.exclude,
+        include=settings.include,
+    )
+    base_files = discovery.base_files
+    near_misses = discovery.near_misses
     if not base_files:
-        raise FileNotFoundError(f"No !yamtype YAML files found under project root {config_root}")
+        msg = f"No !yamtype YAML files found under project root {config_root}"
+        if near_misses:
+            hints = ", ".join(f"{nm.rel_path}:{nm.line} ({nm.tag!r})" for nm in near_misses[:3])
+            msg += (
+                f" (found near-miss header(s): {hints} — "
+                "did you mean '!yamtype' or '!yamtype(<name>)'?)"
+            )
+        raise FileNotFoundError(msg)
 
     parsed_files: list[_ParsedBaseFile] = []
     diagnostics: list[Diagnostic] = []
@@ -1057,7 +1096,7 @@ def _discover_and_parse_base_files(
         if parsed is not None:
             parsed_files.append(parsed)
 
-    return config_root, settings, base_files, parsed_files, diagnostics
+    return config_root, settings, base_files, near_misses, parsed_files, diagnostics
 
 
 def load_config_ir(
@@ -1069,7 +1108,14 @@ def load_config_ir(
     mapping_factory: Callable[[dict[object, object]], object] = dict,
 ) -> LoadedConfigIR:
     """Discover and load !yamtype YAML files (plus optional active overlays) into a validated IR."""
-    config_root, settings, base_files, parsed_files, diagnostics = _discover_and_parse_base_files(
+    (
+        config_root,
+        settings,
+        base_files,
+        _near_misses,
+        parsed_files,
+        diagnostics,
+    ) = _discover_and_parse_base_files(
         root_env,
         mapping_factory,
     )
@@ -1089,6 +1135,7 @@ def load_config_ir(
             config_root,
             exclude=settings.exclude,
             env_source=env_source,
+            allowed_environments=settings.environments,
         )
         if env_diags:
             raise YamtypeError(tuple(env_diags))
@@ -1175,7 +1222,14 @@ def check_project(
     mapping_factory: Callable[[dict[object, object]], object] = dict,
 ) -> CheckResult:
     """Validate discovered !yamtype files, sibling overlays (or active overlays), and !env vars."""
-    config_root, settings, base_files, parsed_files, diagnostics = _discover_and_parse_base_files(
+    (
+        config_root,
+        settings,
+        base_files,
+        near_misses,
+        parsed_files,
+        diagnostics,
+    ) = _discover_and_parse_base_files(
         root_env,
         mapping_factory,
     )
@@ -1195,6 +1249,7 @@ def check_project(
             exclude=settings.exclude,
             scanned_overlays=scanned_overlays,
             env_source=env_source,
+            allowed_environments=settings.environments,
         )
         # Avoid duplicating ambiguity diagnostics if check_all_overlays also reports them
         if check_all_overlays:
@@ -1209,6 +1264,7 @@ def check_project(
             base_files,
             exclude=settings.exclude,
             scanned_overlays=scanned_overlays,
+            allowed_environments=settings.environments,
         )
         diagnostics.extend(ov_disc_diags)
 
@@ -1263,6 +1319,28 @@ def check_project(
                 diagnostics,
             )
 
+    overlay_rel_set: set[str] = set()
+    if scanned_overlays is not None:
+        for ov_items in scanned_overlays.values():
+            for cand_rel, _, _ in ov_items:
+                overlay_rel_set.add(cand_rel)
+
+    near_miss_warnings = tuple(
+        Diagnostic(
+            code="W001",
+            message=(
+                f"Possible typo in header tag {nm.tag!r} — ignored as non-yamtype file "
+                "(did you mean '!yamtype' or '!yamtype(<name>)'?)"
+            ),
+            file=str(nm.path),
+            line=nm.line,
+            col=nm.col,
+            tag=nm.tag,
+        )
+        for nm in near_misses
+        if nm.rel_path not in overlay_rel_set
+    )
+
     return CheckResult(
         root_path=config_root,
         config_files=base_files,
@@ -1270,4 +1348,6 @@ def check_project(
         diagnostics=tuple(diagnostics),
         dotenv_setting=settings.dotenv,
         active_root=active_root,
+        warnings=near_miss_warnings,
+        active_env=active_env,
     )

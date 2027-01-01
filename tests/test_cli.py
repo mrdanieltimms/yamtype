@@ -990,3 +990,56 @@ def test_tree_non_ascii_on_ascii_and_cp1252_stdout_and_e012_env_source(tmp_path:
     res_sync = _run_cli(["sync", "--out", str(proj / "stub_ü.pyi")], cwd=proj, env=env_ascii)
     assert res_sync.returncode == 0, res_sync.stderr
     assert res_sync.stdout.isascii()
+
+
+def test_cli_check_near_miss_warnings_and_allowed_environments_e014(tmp_path: Path) -> None:
+    proj = tmp_path / "typo_cli"
+    proj.mkdir()
+    (proj / ".yamtype").write_text('environments = ["dev", "prod"]\n', encoding="utf-8")
+    (proj / "config.yaml").write_text("!yamtype\nmodel:\n  lr: !float 0.1\n", encoding="utf-8")
+    (proj / "config.prod.yaml").write_text("model:\n  lr: 0.01\n", encoding="utf-8")
+    (proj / "promos.yaml").write_text("!yamltype(promos)\nbogof: !bool true\n", encoding="utf-8")
+
+    env = dict(os.environ, YAMTYPE_ROOT=str(proj))
+    env.pop("YAMTYPE_ENV", None)
+
+    # 1. Near-miss header warns via stderr + OK (1 warning) and JSON `warnings` with exit 0
+    res_warn = _run_cli(["check"], cwd=proj, env=env)
+    assert res_warn.returncode == 0
+    assert "[W001]" in res_warn.stderr
+    assert "!yamltype(promos)" in res_warn.stderr
+    assert "(1 warning)" in res_warn.stdout
+
+    res_warn_json = _run_cli(["check", "--json"], cwd=proj, env=env)
+    assert res_warn_json.returncode == 0
+    warn_payload = json.loads(res_warn_json.stdout)
+    assert warn_payload["ok"] is True
+    assert warn_payload["diagnostics"] == []
+    assert len(warn_payload["warnings"]) == 1
+    assert warn_payload["warnings"][0]["code"] == "W001"
+    assert warn_payload["warnings"][0]["tag"] == "!yamltype(promos)"
+
+    # 2. Unlisted overlay file `config.prdo.yaml` fails `yamtype check` with E014 + suggestion
+    (proj / "config.prdo.yaml").write_text("model:\n  lr: 0.02\n", encoding="utf-8")
+    res_e014 = _run_cli(["check"], cwd=proj, env=env)
+    assert res_e014.returncode == 1
+    assert "[E014]" in res_e014.stderr
+    assert "did you mean 'prod'?" in res_e014.stderr
+    assert "[W001]" in res_e014.stderr
+
+    res_e014_json = _run_cli(["check", "--json"], cwd=proj, env=env)
+    assert res_e014_json.returncode == 1
+    e014_payload = json.loads(res_e014_json.stdout)
+    assert e014_payload["ok"] is False
+    assert [d["code"] for d in e014_payload["diagnostics"]] == ["E014"]
+    assert "did you mean 'prod'?" in e014_payload["diagnostics"][0]["message"]
+    assert [w["code"] for w in e014_payload["warnings"]] == ["W001"]
+
+    # 3. `yamtype tree --env prdo` fails with E014 citing `--env`
+    res_tree = _run_cli(["tree", "--env", "prdo", "--json"], cwd=proj, env=env)
+    assert res_tree.returncode == 1
+    tree_payload = json.loads(res_tree.stdout)
+    assert tree_payload["ok"] is False
+    assert tree_payload["diagnostics"][0]["code"] == "E014"
+    assert "--env 'prdo'" in tree_payload["diagnostics"][0]["message"]
+    assert "did you mean 'prod'?" in tree_payload["diagnostics"][0]["message"]

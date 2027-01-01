@@ -1105,3 +1105,360 @@ def test_unresolved_symlinked_root_in_load_base_and_apply_overlay_and_leaf_sourc
     assert leaf_no_line.source == "f.yaml"
     leaf_no_file = LeafIR("a", ("a",), IntSpec(), "!int", 1, None, dummy_ctx)
     assert leaf_no_file.source is None
+
+
+def test_pruning_dot_dirs_venvs_site_packages_subprojects_tests_and_mlruns(
+    tmp_path: Path,
+) -> None:
+    # Real project located inside a dot-folder itself must still work cleanly
+    proj = tmp_path / ".hidden_project"
+    _write(proj / "pyproject.toml", '[project]\nname = "main"\n')
+    _write(proj / "config.yaml", "!yamtype(app)\nname: !str real\n")
+
+    # 1. Dot-folders: JupyterLab checkpoints, .claude/worktrees, .github, etc.
+    _write(proj / ".ipynb_checkpoints" / "config-checkpoint.yaml", "!yamtype(app)\nname: !str cp\n")
+    _write(
+        proj / ".claude" / "worktrees" / "feat" / "config.yaml", "!yamtype(app)\nname: !str wt\n"
+    )
+    _write(proj / ".custom_hidden" / "dup.yaml", "!yamtype(app)\nname: !str hidden\n")
+
+    # 2. Venvs of arbitrary name: pyvenv.cfg, conda-meta, bin/activate, and standalone site-packages
+    _write(proj / "env" / "pyvenv.cfg", "home = /usr/bin\n")
+    _write(
+        proj / "env" / "lib" / "python3.11" / "site-packages" / "pkg" / "config.yaml",
+        "!yamtype(app)\nname: !str venv_dup\n",
+    )
+    _write(proj / "env" / "stray.yaml", "!yamtype(app)\nname: !str venv_root_dup\n")
+
+    (proj / "conda_env" / "conda-meta").mkdir(parents=True)
+    _write(proj / "conda_env" / "config.yaml", "!yamtype(app)\nname: !str conda_dup\n")
+
+    _write(proj / "legacy_venv" / "bin" / "activate", "# activate\n")
+    _write(proj / "legacy_venv" / "config.yaml", "!yamtype(app)\nname: !str legacy_dup\n")
+
+    _write(proj / "win_venv" / "Scripts" / "activate.bat", "@echo off\n")
+    _write(proj / "win_venv" / "config.yaml", "!yamtype(app)\nname: !str win_venv_dup\n")
+
+    _write(
+        proj / "vendor" / "site-packages" / "pkg" / "config.yaml",
+        "!yamtype(app)\nname: !str sp_dup\n",
+    )
+    _write(
+        proj / "vendor" / "dist-packages" / "pkg" / "config.yaml",
+        "!yamtype(app)\nname: !str dp_dup\n",
+    )
+
+    # 3. Subfolders with their own pyproject.toml, .yamtype, or .git (worktree / nested repo)
+    _write(proj / "services" / "billing" / "pyproject.toml", '[project]\nname = "billing"\n')
+    _write(proj / "services" / "billing" / "config.yaml", "!yamtype(app)\nname: !str sub_py\n")
+
+    _write(proj / "subapp" / ".yamtype", "")
+    _write(proj / "subapp" / "config.yaml", "!yamtype(app)\nname: !str sub_rc\n")
+
+    _write(proj / "worktrees" / "branch1" / ".git", "gitdir: ../../.git/worktrees/branch1\n")
+    _write(proj / "worktrees" / "branch1" / "config.yaml", "!yamtype(app)\nname: !str wt2\n")
+
+    # 4. Test fixtures under tests/ and nested */tests/
+    _write(proj / "tests" / "fixtures" / "sample.yaml", "!yamtype(fixture_leak)\nx: !int 1\n")
+    _write(proj / "src" / "pkg" / "tests" / "case.yaml", "!yamtype(nested_leak)\nx: !int 2\n")
+
+    # 5. MLflow mlruns/ & mlartifacts/, and Weights & Biases wandb/
+    _write(proj / "mlruns" / "0" / "run1" / "config.yaml", "!yamtype(ml_leak)\nx: !int 3\n")
+    _write(
+        proj / "mlartifacts" / "0" / "run1" / "config.yaml",
+        "!yamtype(mlart_leak)\nx: !int 4\n",
+    )
+    _write(proj / "wandb" / "run-1" / "files" / "config.yaml", "!yamtype(wb_leak)\nx: !int 5\n")
+    assert {"mlruns", "mlartifacts", "wandb"}.issubset(DEFAULT_PRUNED_DIRS)
+
+    loaded = load_config_ir(root_env=str(proj), env_name=None)
+    assert [p.relative_to(loaded.root_path).as_posix() for p in loaded.config_files] == [
+        "config.yaml"
+    ]
+    assert [e.name for e in loaded.root.entries] == ["app"]
+
+    # A normal non-venv folder named `env/` (no pyvenv.cfg / conda-meta / activate) IS scanned
+    proj_non_venv = tmp_path / "non_venv_env_dir"
+    _write(proj_non_venv / "env" / "flags.yaml", "!yamtype(flags)\nenabled: !bool true\n")
+    loaded_nv = load_config_ir(root_env=str(proj_non_venv), env_name=None)
+    assert [p.relative_to(loaded_nv.root_path).as_posix() for p in loaded_nv.config_files] == [
+        "env/flags.yaml"
+    ]
+
+
+def test_include_setting_scoping_opt_in_dedup_and_security(tmp_path: Path) -> None:
+    proj = tmp_path / "inc_proj"
+    _write(proj / "root_ignored.yaml", "!yamtype(ignored)\nx: !int 1\n")
+    _write(proj / "configs" / "app.yaml", "!yamtype(app)\nport: !int 8000\n")
+    _write(proj / "configs" / "app.prod.yaml", "port: 9000\n")
+    _write(proj / "configs" / "sub" / "extra.yaml", "!yamtype(extra)\nok: !bool true\n")
+    _write(proj / "src" / "pricing" / "promos.yaml", "!yamtype(promos)\nbogof: !bool true\n")
+    _write(proj / "tests" / "e2e_cfg" / "e2e.yaml", "!yamtype(e2e)\nflag: !bool true\n")
+    _write(proj / "subpkg" / "pyproject.toml", '[project]\nname = "sub"\n')
+    _write(proj / "subpkg" / "sub.yaml", "!yamtype(subpkg)\nn: !int 7\n")
+
+    # include restricts scanning, opts into tests/e2e_cfg & subpkg, deduplicates overlap,
+    # and respects exclude
+    _write(
+        proj / ".yamtype",
+        'include = ["configs", "configs/sub", "src/pricing/promos.yaml", '
+        '"tests/e2e_cfg", "subpkg"]\n'
+        'exclude = ["configs/sub/extra.yaml"]\n',
+    )
+    loaded = load_config_ir(root_env=str(proj), env_name="prod")
+    rels = [p.relative_to(loaded.root_path).as_posix() for p in loaded.config_files]
+    assert rels == [
+        "configs/app.yaml",
+        "src/pricing/promos.yaml",
+        "subpkg/sub.yaml",
+        "tests/e2e_cfg/e2e.yaml",
+    ]
+    top = {e.name: e for e in loaded.root.entries}
+    assert set(top.keys()) == {"app", "promos", "subpkg", "e2e"}
+    app_sec = top["app"]
+    assert isinstance(app_sec, SectionIR)
+    assert isinstance(app_sec.entries[0], LeafIR) and app_sec.entries[0].value == 9000
+
+    # Missing include path -> E006
+    _write(proj / ".yamtype", 'include = ["configs", "does_not_exist"]\n')
+    with pytest.raises(YamtypeError) as exc_missing:
+        load_config_ir(root_env=str(proj), env_name=None)
+    assert [d.code for d in exc_missing.value.diagnostics] == ["E006"]
+
+    # Escaping symlink in include -> E006
+    outside = tmp_path / "outside_inc"
+    _write(outside / "secret.yaml", "!yamtype(esc)\nx: !int 1\n")
+    _symlink_or_skip(proj / "linked_out", outside, target_is_directory=True)
+    _write(proj / ".yamtype", 'include = ["linked_out"]\n')
+    with pytest.raises(YamtypeError) as exc_esc:
+        load_config_ir(root_env=str(proj), env_name=None)
+    assert [d.code for d in exc_esc.value.diagnostics] == ["E006"]
+
+    # Symlink loop in include -> E006
+    _symlink_or_skip(proj / "inc_loop", "inc_loop")
+    _write(proj / ".yamtype", 'include = ["inc_loop"]\n')
+    with pytest.raises(YamtypeError) as exc_loop:
+        load_config_ir(root_env=str(proj), env_name=None)
+    assert [d.code for d in exc_loop.value.diagnostics] == ["E006"]
+
+    # FIFO in include -> E006
+    if hasattr(os, "mkfifo"):
+        os.mkfifo(proj / "inc_fifo")
+        _write(proj / ".yamtype", 'include = ["inc_fifo"]\n')
+        with pytest.raises(YamtypeError) as exc_fifo:
+            load_config_ir(root_env=str(proj), env_name=None)
+        assert [d.code for d in exc_fifo.value.diagnostics] == ["E006"]
+
+    # Non-YAML regular file in include -> E006 (prevents silent typo like app.ymal)
+    _write(proj / "configs" / "app.ymal", "!yamtype(typo)\nx: !int 1\n")
+    _write(proj / ".yamtype", 'include = ["configs/app.yaml", "configs/app.ymal"]\n')
+    with pytest.raises(YamtypeError) as exc_non_yaml:
+        load_config_ir(root_env=str(proj), env_name=None)
+    assert [d.code for d in exc_non_yaml.value.diagnostics] == ["E006"]
+    assert ".yaml" in exc_non_yaml.value.diagnostics[0].message
+    (proj / "configs" / "app.ymal").unlink()
+
+    # Symlinked directory in include respects exclude for base files, subdirs, AND overlays
+    sym_proj = tmp_path / "inc_sym_exclude"
+    _write(sym_proj / "real_cfgs" / "keep.yaml", "!yamtype(keep)\nx: !int 1\n")
+    _write(sym_proj / "real_cfgs" / "keep.prod.yaml", "x: 99\n")
+    _write(sym_proj / "real_cfgs" / "skip.yaml", "!yamtype(skip)\ny: !int 2\n")
+    _write(sym_proj / "real_cfgs" / "sub" / "nested.yaml", "!yamtype(nested)\nz: !int 3\n")
+    _symlink_or_skip(sym_proj / "linked_cfgs", "real_cfgs", target_is_directory=True)
+    _write(
+        sym_proj / ".yamtype",
+        'include = ["linked_cfgs"]\n'
+        'exclude = ["linked_cfgs/skip.yaml", "linked_cfgs/sub", "linked_cfgs/keep.prod.yaml"]\n',
+    )
+    loaded_sym = load_config_ir(root_env=str(sym_proj), env_name=None)
+    assert [e.name for e in loaded_sym.root.entries] == ["keep"]
+    # Excluded overlay under linked_cfgs must also be excluded
+    with pytest.raises(YamtypeError) as exc_ov_ex:
+        load_config_ir(root_env=str(sym_proj), env_name="prod")
+    assert [d.code for d in exc_ov_ex.value.diagnostics] == ["E012"]
+
+    # File-level exclude on a leaf symlink must NOT exclude the real target file
+    leaf_sym_proj = tmp_path / "leaf_sym_exclude"
+    _write(leaf_sym_proj / "real.yaml", "!yamtype(real)\nx: !int 1\n")
+    _symlink_or_skip(leaf_sym_proj / "alias.yaml", "real.yaml")
+    _write(leaf_sym_proj / ".yamtype", 'exclude = ["alias.yaml"]\n')
+    loaded_leaf_sym = load_config_ir(root_env=str(leaf_sym_proj), env_name=None)
+    assert [p.name for p in loaded_leaf_sym.config_files] == ["real.yaml"]
+
+    # Case-insensitive duplicate include spellings deduplicate cleanly on macOS/Windows
+    probe = tmp_path / "inc_ci_probe"
+    _write(probe / "a.txt", "1")
+    if (probe / "A.TXT").is_file() and os.path.samefile(probe / "a.txt", probe / "A.TXT"):
+        _write(proj / ".yamtype", 'include = ["Configs", "configs"]\n')
+        loaded_ci = load_config_ir(root_env=str(proj), env_name=None)
+        assert [p.relative_to(loaded_ci.root_path).as_posix() for p in loaded_ci.config_files] == [
+            "configs/app.yaml",
+            "configs/sub/extra.yaml",
+        ]
+
+
+def test_near_miss_header_warnings_and_chunk_boundaries(tmp_path: Path) -> None:
+    from yamtype._discovery import _inspect_header_stream
+
+    proj = tmp_path / "near_miss"
+    _write(proj / "config.yaml", "!yamtype\nok: !bool true\n")
+
+    # Realistic near-miss typos emit W001 warnings with exact line, col, and tag
+    _write(proj / "typo1.yaml", "!yamltype(promos)\nbogof: !bool true\n")
+    _write(proj / "typo2.yaml", "# comment\n---\n!YAMTYPE\nx: !int 1\n")
+    _write(proj / "typo3.yaml", "--- !yam_type(billing)\nx: !int 1\n")
+    _write(proj / "typo4.yaml", "!!yamtype\nx: !int 1\n")
+    _write(proj / "typo5.yaml", "!yamtpye(ml)\nx: !int 1\n")
+    _write(proj / "typo6.yaml", "!ymltype\nx: !int 1\n")
+
+    # Unrelated YAML root tags must NOT emit false-positive warnings
+    _write(proj / "plain1.yaml", "!config\na: 1\n")
+    _write(proj / "plain2.yaml", "!include other.yaml\n")
+    _write(proj / "plain3.yaml", "!Ref MyBucket\n")
+    _write(proj / "plain4.yaml", "!mytype\na: 1\n")
+    _write(proj / "plain5.yaml", "!!map\na: 1\n")
+    _write(proj / "plain6.yaml", "!<tag:yaml.org,2002:map>\na: 1\n")
+
+    # Near-miss inside pruned dirs (tests/, .ipynb_checkpoints/) must NOT warn
+    _write(proj / "tests" / "typo_in_tests.yaml", "!yamltype(ignored)\nx: !int 1\n")
+    _write(proj / ".ipynb_checkpoints" / "typo_cp.yaml", "!yamltype(ignored)\nx: !int 1\n")
+
+    res = check_project(root_env=str(proj), env_name=None, check_all_overlays=True)
+    assert res.diagnostics == ()
+    by_name = {Path(w.file or "").name: w for w in res.warnings}
+    assert set(by_name.keys()) == {
+        "typo1.yaml",
+        "typo2.yaml",
+        "typo3.yaml",
+        "typo4.yaml",
+        "typo5.yaml",
+        "typo6.yaml",
+    }
+    assert all(w.code == "W001" for w in res.warnings)
+    assert (by_name["typo1.yaml"].line, by_name["typo1.yaml"].col, by_name["typo1.yaml"].tag) == (
+        1,
+        1,
+        "!yamltype(promos)",
+    )
+    assert (by_name["typo2.yaml"].line, by_name["typo2.yaml"].col, by_name["typo2.yaml"].tag) == (
+        3,
+        1,
+        "!YAMTYPE",
+    )
+    assert (by_name["typo3.yaml"].line, by_name["typo3.yaml"].col, by_name["typo3.yaml"].tag) == (
+        1,
+        5,
+        "!yam_type(billing)",
+    )
+
+    # Overlay file carrying a near-miss tag gets E008 (NOT duplicate W001)
+    ov_proj = tmp_path / "ov_near_miss"
+    _write(ov_proj / "config.yaml", "!yamtype\na: !int 1\n")
+    _write(ov_proj / "config.prod.yaml", "!yamltype\na: 2\n")
+    res_ov = check_project(root_env=str(ov_proj), env_name=None, check_all_overlays=True)
+    assert [d.code for d in res_ov.diagnostics] == ["E008"]
+    assert res_ov.warnings == ()
+
+    # Zero valid !yamtype files + near-miss file mentions typo in FileNotFoundError
+    only_typo = tmp_path / "only_typo"
+    _write(only_typo / "promos.yaml", "!yamltype(promos)\nbogof: !bool true\n")
+    with pytest.raises(FileNotFoundError, match=r"promos\.yaml:1.*!yamltype\(promos\)"):
+        load_config_ir(root_env=str(only_typo), env_name=None)
+
+    # Streaming chunk boundary splits right across 4096 bytes preserve exact line, col, and tag
+    for pad_len in (4088, 4092, 4094, 4095, 4096, 4098):
+        for sep in (b"\n", b"\r\n", b"\r"):
+            data = b"#" + b"x" * pad_len + sep + b"  !yamltype(promos)\na: !int 1\n"
+            insp = _inspect_header_stream(io.BytesIO(data))
+            assert insp.kind == "near_miss"
+            assert insp.tag == "!yamltype(promos)"
+            assert insp.line == 2
+            assert insp.col == 3
+
+    # Long whitespace after `---` across chunk boundaries preserves exact 1-based column
+    long_doc_start = b"---" + b" " * 5000 + b"!yamltype(promos)\na: !int 1\n"
+    insp_long = _inspect_header_stream(io.BytesIO(long_doc_start))
+    assert insp_long == ("near_miss", "!yamltype(promos)", 1, 5004)
+
+    # Adversarial binary / invalid UTF-8 / no-trailing-newline streams never crash
+    assert _inspect_header_stream(io.BytesIO(b"!\xff\xfe\x80\n")).kind == "plain"
+    insp_utf8 = _inspect_header_stream(io.BytesIO(b"!yamltype(caf\xc3\xa9)"))
+    assert insp_utf8 == ("near_miss", "!yamltype(café)", 1, 1)
+    insp_bad_utf8 = _inspect_header_stream(io.BytesIO(b"!yamltype(\xff)"))
+    assert insp_bad_utf8.kind == "near_miss"
+    assert insp_bad_utf8.line == 1 and insp_bad_utf8.col == 1
+
+    # Near-miss inside single-file `include` still reports hint in FileNotFoundError and W001
+    inc_nm = tmp_path / "inc_near_miss"
+    _write(inc_nm / "good.yaml", "!yamtype\nx: !int 1\n")
+    _write(inc_nm / "typo.yaml", "!yamltype(promos)\nbogof: !bool true\n")
+    _write(inc_nm / ".yamtype", 'include = ["good.yaml", "typo.yaml"]\n')
+    res_inc_nm = check_project(root_env=str(inc_nm), env_name=None, check_all_overlays=True)
+    assert res_inc_nm.diagnostics == ()
+    assert [w.code for w in res_inc_nm.warnings] == ["W001"]
+    assert res_inc_nm.warnings[0].tag == "!yamltype(promos)"
+
+
+def test_allowed_environments_setting_catches_typos_e014(tmp_path: Path) -> None:
+    proj = tmp_path / "envs_proj"
+    _write(proj / "pyproject.toml", '[tool.yamtype]\nenvironments = ["dev", "staging", "prod"]\n')
+    _write(proj / "config.yaml", "!yamtype\nmodel:\n  lr: !float 0.1\n")
+    _write(proj / "config.prod.yaml", "model:\n  lr: 0.01\n")
+
+    # Valid environment passes check and load
+    assert (
+        check_project(root_env=str(proj), env_name="prod", check_all_overlays=True).diagnostics
+        == ()
+    )
+    loaded = load_config_ir(root_env=str(proj), env_name="prod")
+    model_sec = loaded.root.entries[0]
+    assert isinstance(model_sec, SectionIR)
+    assert isinstance(model_sec.entries[0], LeafIR) and model_sec.entries[0].value == 0.01
+
+    # Typo overlay filename `config.prdo.yaml` fails check_project with E014 and suggestion
+    _write(proj / "config.prdo.yaml", "model:\n  lr: 0.02\n")
+    res_typo = check_project(root_env=str(proj), env_name=None, check_all_overlays=True)
+    assert [d.code for d in res_typo.diagnostics] == ["E014"]
+    assert "prdo" in res_typo.diagnostics[0].message
+    assert "did you mean 'prod'?" in res_typo.diagnostics[0].message
+
+    # Selecting unlisted env `YAMTYPE_ENV=prdo` fails with E014 even when file exists on disk
+    with pytest.raises(YamtypeError) as exc_env:
+        load_config_ir(root_env=str(proj), env_name="prdo")
+    assert [d.code for d in exc_env.value.diagnostics] == ["E014"]
+    assert "did you mean 'prod'?" in exc_env.value.diagnostics[0].message
+
+    # Wrong-case active env `YAMTYPE_ENV=PROD` is also caught as E014 (even on case-insensitive FS)
+    with pytest.raises(YamtypeError) as exc_case:
+        load_config_ir(root_env=str(proj), env_name="PROD")
+    assert [d.code for d in exc_case.value.diagnostics] == ["E014"]
+    assert "did you mean 'prod'?" in exc_case.value.diagnostics[0].message
+    (proj / "config.prdo.yaml").unlink()
+
+    # Empty `environments = []` forbids all overlays
+    _write(proj / ".yamtype", "environments = []\n")
+    res_empty = check_project(root_env=str(proj), env_name=None, check_all_overlays=True)
+    assert [d.code for d in res_empty.diagnostics] == ["E014"]
+    with pytest.raises(YamtypeError) as exc_empty:
+        load_config_ir(root_env=str(proj), env_name="prod")
+    assert [d.code for d in exc_empty.value.diagnostics] == ["E014"]
+
+
+def test_reserved_top_level_names_reload_and_to_dict(tmp_path: Path) -> None:
+    _write(
+        tmp_path / "config.yaml",
+        """!yamtype
+reload: !bool true
+to_dict: !bool false
+app:
+  reload: !bool true
+  to_dict: !str custom
+""",
+    )
+    res = check_project(root_env=str(tmp_path), env_name=None)
+    assert [d.code for d in res.diagnostics] == ["E004", "E004"]
+
+    for reserved in ("reload", "to_dict"):
+        _write(tmp_path / "config.yaml", f"!yamtype({reserved})\nx: !int 1\n")
+        res_mount = check_project(root_env=str(tmp_path), env_name=None)
+        assert [d.code for d in res_mount.diagnostics] == ["E004"]

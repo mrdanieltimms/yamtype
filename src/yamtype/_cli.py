@@ -107,16 +107,26 @@ def _safe_print(text: str, *, file: TextIO | None = None) -> None:
             print(text.encode("ascii", errors="backslashreplace").decode("ascii"), file=stream)
 
 
-def _print_diagnostics(diagnostics: Sequence[Diagnostic], *, as_json: bool) -> None:
+def _print_diagnostics(
+    diagnostics: Sequence[Diagnostic],
+    *,
+    as_json: bool,
+    warnings: Sequence[Diagnostic] = (),
+    include_warnings_key: bool = False,
+) -> None:
     if as_json:
-        payload = {
+        payload: dict[str, object] = {
             "ok": len(diagnostics) == 0,
             "diagnostics": [d.to_dict() for d in diagnostics],
         }
+        if include_warnings_key or warnings:
+            payload["warnings"] = [w.to_dict() for w in warnings]
         print(json.dumps(payload, indent=2))
     else:
         for diag in diagnostics:
             _safe_print(diag.format_human(), file=sys.stderr)
+        for warn in warnings:
+            _safe_print(warn.format_human(), file=sys.stderr)
 
 
 def _cmd_check(*, strict_env: bool, as_json: bool) -> int:
@@ -126,11 +136,16 @@ def _cmd_check(*, strict_env: bool, as_json: bool) -> int:
         _safe_print(f"error: {exc}", file=sys.stderr)
         return 2
     except YamtypeError as exc:
-        _print_diagnostics(exc.diagnostics, as_json=as_json)
+        _print_diagnostics(exc.diagnostics, as_json=as_json, include_warnings_key=True)
         return 1
 
     if result.diagnostics:
-        _print_diagnostics(result.diagnostics, as_json=as_json)
+        _print_diagnostics(
+            result.diagnostics,
+            as_json=as_json,
+            warnings=result.warnings,
+            include_warnings_key=True,
+        )
         return 1
 
     if as_json:
@@ -139,21 +154,30 @@ def _cmd_check(*, strict_env: bool, as_json: bool) -> int:
             "files": [str(p) for p in result.config_files],
             "overlays": [str(p) for p in result.overlay_files],
             "diagnostics": [],
+            "warnings": [w.to_dict() for w in result.warnings],
         }
         print(json.dumps(payload, indent=2))
     else:
+        for warn in result.warnings:
+            _safe_print(warn.format_human(), file=sys.stderr)
         file_count = len(result.config_files)
         ov_count = len(result.overlay_files)
+        warn_count = len(result.warnings)
         if file_count == 1:
             file_label = rel_posix_under_root(result.config_files[0], result.root_path)
         else:
             file_label = f"{file_count} files"
         if ov_count == 0:
-            _safe_print(f"OK: {file_label} valid")
+            summary = f"OK: {file_label} valid"
         elif ov_count == 1:
-            _safe_print(f"OK: {file_label} (+ 1 overlay) valid")
+            summary = f"OK: {file_label} (+ 1 overlay) valid"
         else:
-            _safe_print(f"OK: {file_label} (+ {ov_count} overlays) valid")
+            summary = f"OK: {file_label} (+ {ov_count} overlays) valid"
+        if warn_count == 1:
+            summary += " (1 warning)"
+        elif warn_count > 1:
+            summary += f" ({warn_count} warnings)"
+        _safe_print(summary)
     return 0
 
 

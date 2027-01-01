@@ -802,3 +802,164 @@ out: float = use_promos(yp.promos)
         work, venv_dir, vpy, "bad_multi.py", strict=True
     ).items():
         assert rc != 0, f"{checker} should fail on bad_multi.py:\n{out}"
+
+
+def test_default_stub_path_uv_symlink_mode_does_not_pollute_shared_cache(tmp_path: Path) -> None:
+    """Simulate `uv --link-mode=symlink`: syncing one venv must never write into shared cache."""
+    cache_pkg = tmp_path / "uv_shared_cache" / "yamtype"
+    cache_pkg.mkdir(parents=True)
+    for item in _SRC_PKG.iterdir():
+        if item.is_file() and item.name != "__init__.pyi":
+            shutil.copy2(item, cache_pkg / item.name)
+
+    def _make_symlink_venv(name: str) -> tuple[Path, Path, Path]:
+        venv_dir = tmp_path / name
+        venv.create(venv_dir, symlinks=(os.name != "nt"), with_pip=False)
+        py_ver = f"python{sys.version_info.major}.{sys.version_info.minor}"
+        site_packages = venv_dir / "lib" / py_ver / "site-packages"
+        if not site_packages.is_dir():
+            site_packages = venv_dir / "Lib" / "site-packages"
+        pkg_dir = site_packages / "yamtype"
+        pkg_dir.mkdir(parents=True, exist_ok=True)
+        for item in cache_pkg.iterdir():
+            try:
+                (pkg_dir / item.name).symlink_to(item)
+            except OSError:
+                if os.name == "nt":
+                    pytest.skip("Symlink creation requires elevated privileges on Windows")
+                raise
+        vpy = venv_dir / "bin" / "python"
+        if not vpy.is_file():
+            vpy = venv_dir / "Scripts" / "python.exe"
+        return venv_dir, vpy, pkg_dir
+
+    venv_a, vpy_a, pkg_a = _make_symlink_venv("venv_a")
+    venv_b, vpy_b, pkg_b = _make_symlink_venv("venv_b")
+
+    proj_a = tmp_path / "proj_a"
+    proj_b = tmp_path / "proj_b"
+    proj_a.mkdir()
+    proj_b.mkdir()
+    (proj_a / "config.yaml").write_text("!yamtype\nalpha: !int 1\n", encoding="utf-8")
+    (proj_b / "config.yaml").write_text("!yamtype\nbeta: !str hi\n", encoding="utf-8")
+
+    import ruamel.yaml as ruamel_mod
+
+    ruamel_parent = Path(ruamel_mod.__file__).resolve().parent.parent.parent
+
+    for venv_dir, vpy, proj in ((venv_a, vpy_a, proj_a), (venv_b, vpy_b, proj_b)):
+        env = dict(os.environ)
+        env["VIRTUAL_ENV"] = str(venv_dir)
+        env["YAMTYPE_ROOT"] = str(proj)
+        env["PYTHONPATH"] = str(ruamel_parent)
+        env.pop("YAMTYPE_ENV", None)
+        proc = subprocess.run(
+            [str(vpy), "-m", "yamtype._cli", "sync"],
+            cwd=proj,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+
+    # Also verify pre-existing symlinked __init__.pyi into cache is replaced atomically without
+    # modifying the shared cache file, and `sync --check` passes afterwards
+    sentinel_cache_stub = cache_pkg / "__init__.pyi"
+    sentinel_cache_stub.write_text("# DO NOT OVERWRITE CACHE\n", encoding="utf-8")
+    (pkg_a / "__init__.pyi").unlink()
+    (pkg_a / "__init__.pyi").symlink_to(sentinel_cache_stub)
+
+    env_a = dict(os.environ)
+    env_a["VIRTUAL_ENV"] = str(venv_a)
+    env_a["YAMTYPE_ROOT"] = str(proj_a)
+    env_a["PYTHONPATH"] = str(ruamel_parent)
+    env_a.pop("YAMTYPE_ENV", None)
+    for cli_args in (["-m", "yamtype._cli", "sync"], ["-m", "yamtype._cli", "sync", "--check"]):
+        proc_a = subprocess.run(
+            [str(vpy_a), *cli_args],
+            cwd=proj_a,
+            env=env_a,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc_a.returncode == 0, f"{cli_args}: {proc_a.stdout}\n{proc_a.stderr}"
+    assert not (pkg_a / "__init__.pyi").is_symlink()
+    assert sentinel_cache_stub.read_text(encoding="utf-8") == "# DO NOT OVERWRITE CACHE\n"
+    sentinel_cache_stub.unlink()
+
+    # Shared uv cache MUST NOT contain __init__.pyi
+    assert not (cache_pkg / "__init__.pyi").exists()
+
+    # Each venv gets ONLY its own project's stub
+    stub_a = (pkg_a / "__init__.pyi").read_text(encoding="utf-8")
+    stub_b = (pkg_b / "__init__.pyi").read_text(encoding="utf-8")
+    assert not (pkg_a / "__init__.pyi").is_symlink()
+    assert not (pkg_b / "__init__.pyi").is_symlink()
+    assert "alpha: _final[_int]" in stub_a and "beta" not in stub_a
+    assert "beta: _final[_str]" in stub_b and "alpha" not in stub_b
+
+    # Strict checkers confirm complete isolation between the two symlink-installed venvs
+    work_a = tmp_path / "work_a"
+    work_b = tmp_path / "work_b"
+    work_a.mkdir()
+    work_b.mkdir()
+    (work_a / "use_a.py").write_text(
+        "import yamtype as yp\n"
+        "x: int = yp.alpha\n"
+        "yp.reload()\n"
+        "d: dict[str, object] = yp.to_dict()\n",
+        encoding="utf-8",
+    )
+    (work_b / "use_b.py").write_text(
+        "import yamtype as yp\n"
+        "s: str = yp.beta\n"
+        "yp.reload()\n"
+        "d: dict[str, object] = yp.to_dict()\n",
+        encoding="utf-8",
+    )
+    (work_b / "wrong_from_a.py").write_text(
+        "import yamtype as yp\nx = yp.alpha\n",
+        encoding="utf-8",
+    )
+    for checker, (rc, out) in _run_checkers(work_a, venv_a, vpy_a, "use_a.py", strict=True).items():
+        assert rc == 0, f"{checker} failed on use_a.py:\n{out}"
+    for checker, (rc, out) in _run_checkers(work_b, venv_b, vpy_b, "use_b.py", strict=True).items():
+        assert rc == 0, f"{checker} failed on use_b.py:\n{out}"
+    for checker, (rc, out) in _run_checkers(
+        work_b, venv_b, vpy_b, "wrong_from_a.py", strict=True
+    ).items():
+        assert rc != 0, f"{checker} should fail on wrong_from_a.py:\n{out}"
+
+
+def test_reload_and_to_dict_strict_type_checking(tmp_path: Path) -> None:
+    venv_dir, vpy, pkg_dir = _create_isolated_venv(tmp_path)
+    proj = tmp_path / "proj"
+    work = tmp_path / "work"
+    proj.mkdir()
+    work.mkdir()
+
+    (proj / "config.yaml").write_text(
+        "!yamtype\nmodel:\n  lr: !float 0.01\ndict:\n  k: !str v\n",
+        encoding="utf-8",
+    )
+    assert sync_stubs(out=pkg_dir / "__init__.pyi", root_env=str(proj)).up_to_date
+
+    (work / "api_usage.py").write_text(
+        """
+import json
+import yamtype as yp
+
+yp.reload()
+full: dict[str, object] = yp.to_dict()
+sec: dict[str, object] = yp.to_dict(yp.model)
+d_val: str = yp.dict.k
+payload: str = json.dumps(full)
+""",
+        encoding="utf-8",
+    )
+    for checker, (rc, out) in _run_checkers(
+        work, venv_dir, vpy, "api_usage.py", strict=True
+    ).items():
+        assert rc == 0, f"{checker} failed on api_usage.py:\n{out}"

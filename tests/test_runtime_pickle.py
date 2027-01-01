@@ -766,13 +766,16 @@ sec2:
     with pytest.raises(AttributeError):
         del cell.x  # type: ignore[attr-defined]
 
-    # Nullable _EnvCell caches (gen, None) cleanly in _cache (does not re-read once resolved)
+    # Nullable _EnvCell caches None while env is unchanged and reactively updates on env changes
     monkeypatch.delenv("NULLABLE_CELL_VAR", raising=False)
     null_cell = _EnvCell(
         "NULLABLE_CELL_VAR", EnvSpec(inner=StrSpec(), nullable=True), str(tmp_path), True
     )
     assert null_cell.resolve() is None
+    assert object.__getattribute__(null_cell, "_cache") is not None
     monkeypatch.setenv("NULLABLE_CELL_VAR", "set-after-resolve")
+    assert null_cell.resolve() == "set-after-resolve"
+    monkeypatch.delenv("NULLABLE_CELL_VAR", raising=False)
     assert null_cell.resolve() is None
 
     fd_env: _FrozenDict[str, object] = _FrozenDict({"tok": cell})
@@ -928,3 +931,1182 @@ else:
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
+
+
+def test_reload_updates_yaml_invalidates_env_and_handles_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text(
+        "!yamtype\nmodel:\n  lr: !float(0.0;1.0) 0.01\n"
+        "secrets:\n  workers: !env(int(1;64);default=4) RELOAD_WORKERS\n"
+        "  req_tok: !env(str) RELOAD_REQ_TOK\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("YAMTYPE_ROOT", str(tmp_path))
+    monkeypatch.delenv("YAMTYPE_ENV", raising=False)
+    monkeypatch.setenv("RELOAD_WORKERS", "8")
+    monkeypatch.delenv("RELOAD_REQ_TOK", raising=False)
+
+    detached_secrets = yp.secrets  # type: ignore[attr-defined]
+    assert yp.model.lr == 0.01  # type: ignore[attr-defined]
+    assert detached_secrets.workers == 8
+
+    # Edit YAML and env var (even while req_tok stays unset) -> reload() refreshes everything
+    cfg.write_text(
+        "!yamtype\nmodel:\n  lr: !float(0.0;1.0) 0.25\n"
+        "extra_flag: !bool true\n"
+        "secrets:\n  workers: !env(int(1;64);default=4) RELOAD_WORKERS\n"
+        "  req_tok: !env(str) RELOAD_REQ_TOK\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("RELOAD_WORKERS", "16")
+    yp.reload()
+
+    assert yp.model.lr == 0.25  # type: ignore[attr-defined]
+    assert yp.extra_flag is True  # type: ignore[attr-defined]
+    assert yp.secrets.workers == 16  # type: ignore[attr-defined]
+    # Even previously detached section reference re-reads env var after reload()
+    assert detached_secrets.workers == 16
+
+    # Broken edit -> reload() raises YamtypeError and leaves cache cleared (no stale data)
+    cfg.write_text("!yamtype\nmodel:\n  lr: !float(0.0;1.0) 99.0\n", encoding="utf-8")
+    with pytest.raises(YamtypeError) as exc_bad:
+        yp.reload()
+    assert exc_bad.value.diagnostics[0].code == "E002"
+    with pytest.raises(YamtypeError):
+        _ = yp.model.lr  # type: ignore[attr-defined]
+
+    # Fix edit -> reload() recovers cleanly
+    cfg.write_text("!yamtype\nmodel:\n  lr: !float(0.0;1.0) 0.5\n", encoding="utf-8")
+    yp.reload()
+    assert yp.model.lr == 0.5  # type: ignore[attr-defined]
+
+
+def test_module_dir_notebook_autocomplete_and_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "config.yaml").write_text(
+        "!yamtype\nmodel:\n  lr: !float 0.1\npriors:\n  a: !int 1\n"
+        "secrets:\n  api_key: !env(str) DIR_UNSET_SECRET\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("YAMTYPE_ROOT", str(proj))
+    monkeypatch.delenv("YAMTYPE_ENV", raising=False)
+    monkeypatch.delenv("DIR_UNSET_SECRET", raising=False)
+
+    # dir(yp) lists top-level config keys + public API without resolving unset secrets
+    names = dir(yp)
+    assert names == sorted(
+        ["__version__", "check", "model", "priors", "reload", "secrets", "to_dict"]
+    )
+
+    # Empty dir / invalid YAML -> dir(yp) falls back gracefully instead of crashing
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    monkeypatch.setenv("YAMTYPE_ROOT", str(empty))
+    assert dir(yp) == ["__version__", "check", "reload", "to_dict"]
+
+    broken = tmp_path / "broken"
+    broken.mkdir()
+    (broken / "config.yaml").write_text("!yamtype\nbad: 123\n", encoding="utf-8")
+    monkeypatch.setenv("YAMTYPE_ROOT", str(broken))
+    assert dir(yp) == ["__version__", "check", "reload", "to_dict"]
+
+
+def test_to_dict_nested_json_serializable_and_secret_safe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    from yamtype._grammar import EnvSpec, StrSpec
+    from yamtype._runtime import _EnvCell
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / ".yamtype").write_text("dotenv = true\n", encoding="utf-8")
+    (proj / ".env").write_text("TD_SECRET=DOTENV_SECRET_DO_NOT_LEAK\n", encoding="utf-8")
+    (proj / "config.yaml").write_text(
+        "!yamtype\n"
+        "model:\n"
+        "  name: !str resnet\n"
+        "  lr: !float(0.0;1.0) 0.05\n"
+        "  tags: !list(str) [a, b]\n"
+        "  note: !str? null\n"
+        "  created: !date 2027-01-01\n"
+        "  updated: !datetime 2027-01-01T10:30:00Z\n"
+        "  out_dir: !path data/out\n"
+        "  nested:\n"
+        "    depth: !int 3\n"
+        "  int_map: !dict(int;str)\n"
+        "    1: one\n"
+        "  bool_map: !dict(bool;int)\n"
+        "    true: 1\n"
+        "  date_map: !dict(date;path)\n"
+        "    2027-01-01: data/jan.csv\n"
+        "secrets:\n"
+        "  api_key: !env(str) TD_SECRET\n"
+        "  unset_key: !env(str) TD_UNSET_SECRET\n"
+        "top_env: !env(str) TD_TOP_SECRET\n",
+        encoding="utf-8",
+    )
+    (proj / "config.prod.yaml").write_text(
+        "secrets:\n  api_key: OVERLAY_LITERAL_DO_NOT_LEAK\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("YAMTYPE_ROOT", str(proj))
+    monkeypatch.delenv("YAMTYPE_ENV", raising=False)
+    monkeypatch.setenv("TD_TOP_SECRET", "LIVE_TOP_SECRET_999")
+    monkeypatch.delenv("TD_SECRET", raising=False)
+    monkeypatch.delenv("TD_UNSET_SECRET", raising=False)
+
+    # Resolve TD_SECRET and TD_TOP_SECRET first so cells hold cached secrets in memory
+    assert yp.secrets.api_key == "DOTENV_SECRET_DO_NOT_LEAK"  # type: ignore[attr-defined]
+    assert yp.top_env == "LIVE_TOP_SECRET_999"  # type: ignore[attr-defined]
+
+    exported = yp.to_dict()
+    assert exported == yp.to_dict(yp)
+    assert exported["top_env"] == "<$TD_TOP_SECRET>"
+    assert exported["secrets"] == {
+        "api_key": "<$TD_SECRET>",
+        "unset_key": "<$TD_UNSET_SECRET>",
+    }
+    assert exported["model"] == {
+        "name": "resnet",
+        "lr": 0.05,
+        "tags": ["a", "b"],
+        "note": None,
+        "created": "2027-01-01",
+        "updated": "2027-01-01T10:30:00+00:00",
+        "out_dir": str((proj / "data" / "out").resolve()),
+        "nested": {"depth": 3},
+        "int_map": {"1": "one"},
+        "bool_map": {"true": 1},
+        "date_map": {"2027-01-01": str((proj / "data" / "jan.csv").resolve())},
+    }
+
+    # Strictly JSON-serializable round-trip with zero secrets anywhere
+    encoded = json.dumps(exported, allow_nan=False)
+    assert json.loads(encoded) == exported
+    assert "DOTENV_SECRET_DO_NOT_LEAK" not in encoded
+    assert "LIVE_TOP_SECRET_999" not in encoded
+
+    # Single-section export + mutating returned dict does not mutate frozen config
+    model_dict = yp.to_dict(yp.model)  # type: ignore[attr-defined]
+    assert model_dict == exported["model"]
+    model_dict["name"] = "mutated"
+    assert yp.model.name == "resnet"  # type: ignore[attr-defined]
+
+    # Overlaid !env leaf stays masked in to_dict() even after pickle round-trip
+    monkeypatch.setenv("YAMTYPE_ENV", "prod")
+    prod_exported = yp.to_dict()
+    assert prod_exported["secrets"] == {
+        "api_key": "<$TD_SECRET>",
+        "unset_key": "<$TD_UNSET_SECRET>",
+    }
+    assert "OVERLAY_LITERAL_DO_NOT_LEAK" not in json.dumps(prod_exported)
+    unpickled_sec = pickle.loads(pickle.dumps(yp.secrets))  # type: ignore[attr-defined]
+    assert yp.to_dict(unpickled_sec) == {
+        "api_key": "<$TD_SECRET>",
+        "unset_key": "<$TD_UNSET_SECRET>",
+    }
+
+    # _FrozenDict passed directly to to_dict() exports cleanly without resolving _EnvCell
+    assert yp.to_dict(yp.model.int_map) == {"1": "one"}  # type: ignore[attr-defined]
+    assert yp.to_dict(yp.model.date_map) == {  # type: ignore[attr-defined]
+        "2027-01-01": str((proj / "data" / "jan.csv").resolve())
+    }
+    cell = _EnvCell("DICT_NEVER_RESOLVE", EnvSpec(inner=StrSpec()), str(proj), True)
+    env_frozen_dict = _FrozenDict({"k": cell})
+    assert yp.to_dict(env_frozen_dict) == {"k": "<$DICT_NEVER_RESOLVE>"}
+    manual_node = _FrozenNode({"d": env_frozen_dict})
+    assert yp.to_dict(manual_node) == {"d": {"k": "<$DICT_NEVER_RESOLVE>"}}
+
+    # Invalid argument raises TypeError
+    with pytest.raises(TypeError, match="config section"):
+        yp.to_dict(123)
+
+    # Audit hook confirms to_dict() NEVER opens .env even when dotenv = true
+    audit_script = """
+import json, sys
+import yamtype as yp
+
+env_opens = []
+def hook(event, args):
+    if event == "open" and ".env" in str(args[0]):
+        env_opens.append(str(args[0]))
+
+sys.addaudithook(hook)
+data = yp.to_dict()
+dumped = json.dumps(data, allow_nan=False)
+assert "DOTENV_SECRET_DO_NOT_LEAK" not in dumped
+assert "<$TD_SECRET>" in dumped
+assert env_opens == [], f"Unexpected .env open: {env_opens}"
+"""
+    sub_env = dict(os.environ)
+    sub_env["YAMTYPE_ROOT"] = str(proj)
+    sub_env.pop("YAMTYPE_ENV", None)
+    sub_env.pop("TD_SECRET", None)
+    sub_env.pop("TD_UNSET_SECRET", None)
+    sub_env.pop("TD_TOP_SECRET", None)
+    proc = subprocess.run(
+        [sys.executable, "-c", audit_script],
+        cwd=proj,
+        env=sub_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_check_emits_user_warning_on_near_miss_header(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "config.yaml").write_text("!yamtype\nx: !int 1\n", encoding="utf-8")
+    (tmp_path / "promos.yaml").write_text("!yamltype(promos)\nbogof: !bool true\n", "utf-8")
+    monkeypatch.setenv("YAMTYPE_ROOT", str(tmp_path))
+    monkeypatch.delenv("YAMTYPE_ENV", raising=False)
+
+    with pytest.warns(UserWarning, match=r"W001.*!yamltype\(promos\)") as record:
+        yp.check()
+    # Warning stacklevel must point to this test call site, not yamtype/__init__.py
+    assert Path(record[0].filename).name == Path(__file__).name
+
+
+def test_reload_chdir_safe_and_typo_recovery_in_subprocess(tmp_path: Path) -> None:
+    proj = tmp_path / "proj"
+    other = tmp_path / "other"
+    proj.mkdir()
+    other.mkdir()
+    (proj / "pyproject.toml").write_text('[project]\nname = "demo"\n', encoding="utf-8")
+    cfg = proj / "config.yaml"
+
+    script = f"""
+import os
+from pathlib import Path
+import yamtype as yp
+from yamtype._grammar import YamtypeError
+
+cfg = Path({str(cfg)!r})
+assert yp.model.lr == 0.01
+os.chdir({str(other)!r})
+
+# 1. Edit YAML while chdir'd in unrelated dir -> reload() still refreshes from cached root
+cfg.write_text("!yamtype\\nmodel:\\n  lr: !float(0.0;1.0) 0.25\\n", encoding="utf-8")
+yp.reload()
+assert yp.model.lr == 0.25
+
+# 2. Broken edit -> reload() fails cleanly, then fixed edit -> direct access & check() & reload()
+#    all still recover after chdir without losing the cached project root
+cfg.write_text("!yamtype\\nmodel:\\n  lr: !float(0.0;1.0) 99.0\\n", encoding="utf-8")
+try:
+    yp.reload()
+    raise AssertionError("Expected YamtypeError")
+except YamtypeError as exc:
+    assert exc.diagnostics[0].code == "E002"
+
+cfg.write_text("!yamtype\\nmodel:\\n  lr: !float(0.0;1.0) 0.5\\n", encoding="utf-8")
+assert yp.model.lr == 0.5
+
+cfg.write_text("!yamtype\\nmodel:\\n  lr: !float(0.0;1.0) 99.0\\n", encoding="utf-8")
+try:
+    yp.reload()
+    raise AssertionError("Expected YamtypeError")
+except YamtypeError as exc:
+    assert exc.diagnostics[0].code == "E002"
+
+cfg.write_text("!yamtype\\nmodel:\\n  lr: !float(0.0;1.0) 0.6\\n", encoding="utf-8")
+yp.check()
+assert yp.model.lr == 0.6
+
+yp.reload()
+assert yp.model.lr == 0.6
+"""
+    for root_val in (None, "."):
+        cfg.write_text("!yamtype\nmodel:\n  lr: !float(0.0;1.0) 0.01\n", encoding="utf-8")
+        env = dict(os.environ)
+        if root_val is None:
+            env.pop("YAMTYPE_ROOT", None)
+        else:
+            env["YAMTYPE_ROOT"] = root_val
+        env.pop("YAMTYPE_ENV", None)
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=proj,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"root={root_val!r}: {proc.stderr}"
+
+
+def test_reload_concurrency_and_dir_oserror_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proj = tmp_path / "conc_reload"
+    proj.mkdir()
+    (proj / "config.yaml").write_text(
+        "!yamtype\nmodel:\n  lr: !float 0.05\nsecrets:\n  tok: !env(str) CONC_RELOAD_TOK\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("YAMTYPE_ROOT", str(proj))
+    monkeypatch.delenv("YAMTYPE_ENV", raising=False)
+    monkeypatch.setenv("CONC_RELOAD_TOK", "secret-val-1")
+
+    assert yp.model.lr == 0.05  # type: ignore[attr-defined]
+    assert yp.secrets.tok == "secret-val-1"  # type: ignore[attr-defined]
+
+    barrier = threading.Barrier(12)
+    errors: list[BaseException] = []
+    err_lock = threading.Lock()
+
+    def worker(idx: int) -> None:
+        try:
+            barrier.wait()
+            for _ in range(15):
+                if idx % 3 == 0:
+                    yp.reload()
+                elif idx % 3 == 1:
+                    assert yp.model.lr == 0.05  # type: ignore[attr-defined]
+                    assert yp.secrets.tok == "secret-val-1"  # type: ignore[attr-defined]
+                else:
+                    names = dir(yp)
+                    assert "model" in names and "secrets" in names
+                    exported = yp.to_dict()
+                    assert exported["secrets"] == {"tok": "<$CONC_RELOAD_TOK>"}
+        except BaseException as exc:  # pragma: no cover
+            with err_lock:
+                errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(12)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert errors == []
+
+    # Stale in-flight cold yp.check() must NOT repopulate _CACHE after a concurrent reload()
+    import yamtype._loader as loader_mod
+    import yamtype._runtime as rt
+
+    cache_key = (str(proj), None)
+    rt._CACHE.pop(cache_key, None)
+    real_check_project = loader_mod.check_project
+
+    def _check_project_with_concurrent_failed_reload(*args: Any, **kwargs: Any) -> Any:
+        res = real_check_project(*args, **kwargs)
+        (proj / "config.yaml").write_text("!yamtype\nmodel:\n  lr: !float bad\n", encoding="utf-8")
+        with pytest.raises(YamtypeError):
+            yp.reload()
+        return res
+
+    monkeypatch.setattr(loader_mod, "check_project", _check_project_with_concurrent_failed_reload)
+    yp.check(strict_env=False)
+    assert cache_key not in rt._CACHE
+
+    # dir(yp) falls back gracefully on PermissionError / OSError (not just FileNotFoundError)
+    def _raise_perm() -> Any:
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(rt, "_get_root_node", _raise_perm)
+    assert dir(yp) == ["__version__", "check", "reload", "to_dict"]
+
+
+def test_reactive_env_updates_on_environ_dotenv_flag_and_dotenv_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proj = tmp_path / "reactive_env"
+    proj.mkdir()
+    (proj / "config.yaml").write_text(
+        """!yamtype
+secrets:
+  workers: !env(int(1;64);default=4) REACT_WORKERS
+  req_key: !env(str(min=1)) REACT_REQ_KEY
+  opt_tok: !env(str)? REACT_OPT_TOK
+""",
+        encoding="utf-8",
+    )
+    dotenv_path = proj / ".env"
+    dotenv_path.write_text("REACT_WORKERS=12\nREACT_REQ_KEY=from-dotenv-v1\n", encoding="utf-8")
+
+    monkeypatch.setenv("YAMTYPE_ROOT", str(proj))
+    monkeypatch.delenv("YAMTYPE_ENV", raising=False)
+    monkeypatch.delenv("YAMTYPE_DOTENV", raising=False)
+    monkeypatch.delenv("REACT_WORKERS", raising=False)
+    monkeypatch.delenv("REACT_REQ_KEY", raising=False)
+    monkeypatch.delenv("REACT_OPT_TOK", raising=False)
+
+    detached = yp.secrets  # type: ignore[attr-defined]
+
+    # 1. Default & nullable values when unset and dotenv disabled
+    assert yp.secrets.workers == 4  # type: ignore[attr-defined]
+    assert detached.workers == 4
+    assert yp.secrets.opt_tok is None  # type: ignore[attr-defined]
+
+    # 2. Setting, mutating, invalidating, and deleting os.environ updates immediately
+    monkeypatch.setenv("REACT_WORKERS", "16")
+    assert yp.secrets.workers == 16  # type: ignore[attr-defined]
+    assert detached.workers == 16
+
+    monkeypatch.setenv("REACT_WORKERS", "32")
+    assert yp.secrets.workers == 32  # type: ignore[attr-defined]
+
+    monkeypatch.setenv("REACT_WORKERS", "999")
+    with pytest.raises(YamtypeError) as exc_oob:
+        _ = yp.secrets.workers  # type: ignore[attr-defined]
+    assert exc_oob.value.diagnostics[0].code == "E002"
+
+    monkeypatch.delenv("REACT_WORKERS", raising=False)
+    assert yp.secrets.workers == 4  # type: ignore[attr-defined]
+
+    # 3. Required !env: set -> empty (E002) -> deleted (E005) -> re-set
+    monkeypatch.setenv("REACT_REQ_KEY", "live-1")
+    assert yp.secrets.req_key == "live-1"  # type: ignore[attr-defined]
+    monkeypatch.setenv("REACT_REQ_KEY", "")
+    with pytest.raises(YamtypeError) as exc_empty:
+        _ = yp.secrets.req_key  # type: ignore[attr-defined]
+    assert exc_empty.value.diagnostics[0].code == "E002"
+    monkeypatch.delenv("REACT_REQ_KEY", raising=False)
+    with pytest.raises(YamtypeError) as exc_missing:
+        _ = yp.secrets.req_key  # type: ignore[attr-defined]
+    assert exc_missing.value.diagnostics[0].code == "E005"
+
+    # 4. Nullable !env transitions None -> value -> None
+    monkeypatch.setenv("REACT_OPT_TOK", "tok-1")
+    assert yp.secrets.opt_tok == "tok-1"  # type: ignore[attr-defined]
+    monkeypatch.delenv("REACT_OPT_TOK", raising=False)
+    assert yp.secrets.opt_tok is None  # type: ignore[attr-defined]
+
+    # 5. Toggling YAMTYPE_DOTENV reactively enables/disables .env fallback and catches bad values
+    monkeypatch.setenv("YAMTYPE_DOTENV", "1")
+    assert yp.secrets.workers == 12  # type: ignore[attr-defined]
+    assert yp.secrets.req_key == "from-dotenv-v1"  # type: ignore[attr-defined]
+
+    monkeypatch.setenv("YAMTYPE_DOTENV", "0")
+    assert yp.secrets.workers == 4  # type: ignore[attr-defined]
+    with pytest.raises(YamtypeError) as exc_disabled:
+        _ = yp.secrets.req_key  # type: ignore[attr-defined]
+    assert exc_disabled.value.diagnostics[0].code == "E005"
+
+    monkeypatch.setenv("YAMTYPE_DOTENV", "invalid-flag")
+    with pytest.raises(YamtypeError) as exc_bad_flag:
+        _ = yp.secrets.workers  # type: ignore[attr-defined]
+    assert exc_bad_flag.value.diagnostics[0].code == "E006"
+
+    # 6. Editing, deleting, and recreating enabled .env file updates automatically
+    monkeypatch.setenv("YAMTYPE_DOTENV", "1")
+    assert yp.secrets.req_key == "from-dotenv-v1"  # type: ignore[attr-defined]
+    dotenv_path.write_text("REACT_WORKERS=24\nREACT_REQ_KEY=from-dotenv-v2\n", encoding="utf-8")
+    st = os.stat(dotenv_path)
+    os.utime(dotenv_path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+    assert yp.secrets.workers == 24  # type: ignore[attr-defined]
+    assert yp.secrets.req_key == "from-dotenv-v2"  # type: ignore[attr-defined]
+
+    dotenv_path.unlink()
+    assert yp.secrets.workers == 4  # type: ignore[attr-defined]
+    with pytest.raises(YamtypeError) as exc_unlinked:
+        _ = yp.secrets.req_key  # type: ignore[attr-defined]
+    assert exc_unlinked.value.diagnostics[0].code == "E005"
+
+    dotenv_path.write_text("REACT_WORKERS=48\nREACT_REQ_KEY=from-dotenv-v3\n", encoding="utf-8")
+    assert yp.secrets.workers == 48  # type: ignore[attr-defined]
+    assert yp.secrets.req_key == "from-dotenv-v3"  # type: ignore[attr-defined]
+
+    # 7. Repeated reads with unchanged .env do NOT re-open .env (cache hit via stat signature)
+    audit_script = f"""
+import sys
+from pathlib import Path
+import yamtype as yp
+
+dotenv_resolved = str((Path({str(proj)!r}) / ".env").resolve())
+opens = 0
+def hook(event, args):
+    global opens
+    if event == "open" and str(args[0]) == dotenv_resolved:
+        opens += 1
+
+sys.addaudithook(hook)
+assert yp.secrets.workers == 48
+assert opens == 1, f"Expected 1 .env open on first read, got {{opens}}"
+for _ in range(10):
+    assert yp.secrets.workers == 48
+assert opens == 1, f"Expected cached hits without re-opening .env, got {{opens}}"
+"""
+    sub_env = dict(os.environ)
+    sub_env["YAMTYPE_ROOT"] = str(proj)
+    sub_env["YAMTYPE_DOTENV"] = "1"
+    sub_env.pop("YAMTYPE_ENV", None)
+    sub_env.pop("REACT_WORKERS", None)
+    proc = subprocess.run(
+        [sys.executable, "-c", audit_script],
+        cwd=proj,
+        env=sub_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_reactive_env_concurrent_mutations_and_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "config.yaml").write_text(
+        "!yamtype\nsecrets:\n  workers: !env(int(1;64);default=4) CONC_MUT_WORKERS\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("YAMTYPE_ROOT", str(tmp_path))
+    monkeypatch.delenv("YAMTYPE_ENV", raising=False)
+    monkeypatch.setenv("CONC_MUT_WORKERS", "8")
+
+    allowed = {4, 8, 16, 32}
+    barrier = threading.Barrier(8)
+    errors: list[BaseException] = []
+    err_lock = threading.Lock()
+
+    def worker(idx: int) -> None:
+        try:
+            barrier.wait()
+            for step in range(40):
+                if idx == 0:
+                    val = ("8", "16", "32", None)[step % 4]
+                    if val is None:
+                        os.environ.pop("CONC_MUT_WORKERS", None)
+                    else:
+                        os.environ["CONC_MUT_WORKERS"] = val
+                else:
+                    seen = int(yp.secrets.workers)  # type: ignore[attr-defined]
+                    assert seen in allowed, f"Unexpected value: {seen}"
+        except BaseException as exc:  # pragma: no cover
+            with err_lock:
+                errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert errors == []
+
+    monkeypatch.setenv("CONC_MUT_WORKERS", "20")
+    assert yp.secrets.workers == 20  # type: ignore[attr-defined]
+
+
+def test_reactive_env_aba_race_safety_and_k8s_dotenv_rotation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import yamtype._env as env_mod
+
+    proj = tmp_path / "aba_proj"
+    proj.mkdir()
+    (proj / "config.yaml").write_text(
+        "!yamtype\nsecrets:\n  tok: !env(str;default=def_val) ABA_RACE_TOK\n",
+        encoding="utf-8",
+    )
+    (proj / ".yamtype").write_text("dotenv = true\n", encoding="utf-8")
+    (proj / ".env").write_text("ABA_RACE_TOK=from-dotenv\n", encoding="utf-8")
+
+    monkeypatch.setenv("YAMTYPE_ROOT", str(proj))
+    monkeypatch.delenv("YAMTYPE_ENV", raising=False)
+    monkeypatch.setenv("YAMTYPE_DOTENV", "1")
+    monkeypatch.delenv("ABA_RACE_TOK", raising=False)
+
+    # 1. Transient ABA mutations on os.environ[var_name] AND YAMTYPE_DOTENV during .env fallback
+    #    must never poison _EnvCell._cache with stale env or disabled-dotenv default values
+    real_read = env_mod._read_and_parse_dotenv
+    injected = False
+
+    def _racing_read(dotenv_path: Path, config_root: Path) -> Any:
+        nonlocal injected
+        if not injected:
+            injected = True
+            os.environ["ABA_RACE_TOK"] = "TRANSIENT_ENV_VAL"
+            os.environ["YAMTYPE_DOTENV"] = "0"
+            try:
+                return real_read(dotenv_path, config_root)
+            finally:
+                os.environ.pop("ABA_RACE_TOK", None)
+                os.environ["YAMTYPE_DOTENV"] = "1"
+        return real_read(dotenv_path, config_root)
+
+    monkeypatch.setattr(env_mod, "_read_and_parse_dotenv", _racing_read)
+    assert yp.secrets.tok == "from-dotenv"  # type: ignore[attr-defined]
+    assert yp.secrets.tok == "from-dotenv"  # type: ignore[attr-defined]
+    assert injected is True
+
+    # 2. Kubernetes ..data symlink rotation on mounted .env updates !env reactively
+    k8s = tmp_path / "k8s_dotenv"
+    k8s.mkdir()
+    snap1 = k8s / "..2027_01_01"
+    snap2 = k8s / "..2027_01_02"
+    snap1.mkdir()
+    snap2.mkdir()
+    (snap1 / "config.yaml").write_text(
+        "!yamtype\nsecrets:\n  tok: !env(str) K8S_ROT_TOK\n", encoding="utf-8"
+    )
+    (snap2 / "config.yaml").write_text(
+        "!yamtype\nsecrets:\n  tok: !env(str) K8S_ROT_TOK\n", encoding="utf-8"
+    )
+    (snap1 / ".yamtype").write_text('dotenv = "..data/.env"\n', encoding="utf-8")
+    (snap2 / ".yamtype").write_text('dotenv = "..data/.env"\n', encoding="utf-8")
+    (snap1 / ".env").write_text("K8S_ROT_TOK=secret-v1\n", encoding="utf-8")
+    (snap2 / ".env").write_text("K8S_ROT_TOK=secret-v2\n", encoding="utf-8")
+    try:
+        (k8s / "..data").symlink_to(snap1.name, target_is_directory=True)
+        (k8s / "config.yaml").symlink_to("..data/config.yaml")
+        (k8s / ".yamtype").symlink_to("..data/.yamtype")
+        (k8s / ".env").symlink_to("..data/.env")
+    except OSError:
+        if os.name == "nt":
+            return
+        raise
+
+    monkeypatch.setenv("YAMTYPE_ROOT", str(k8s))
+    monkeypatch.delenv("YAMTYPE_DOTENV", raising=False)
+    monkeypatch.delenv("K8S_ROT_TOK", raising=False)
+    assert yp.secrets.tok == "secret-v1"  # type: ignore[attr-defined]
+
+    # Atomically swap ..data -> ..2027_01_02
+    tmp_link = k8s / "..data_tmp"
+    tmp_link.symlink_to(snap2.name, target_is_directory=True)
+    os.replace(tmp_link, k8s / "..data")
+    assert yp.secrets.tok == "secret-v2"  # type: ignore[attr-defined]
+
+
+class _FakeIPythonEvents:
+    def __init__(self) -> None:
+        self.registrations: list[tuple[str, Any]] = []
+
+    def register(self, event: str, callback: Any) -> None:
+        self.registrations.append((event, callback))
+
+    def trigger_pre_run_cell(
+        self,
+        info: object = None,
+        *,
+        with_arg: bool = True,
+        as_kwarg: bool = False,
+    ) -> None:
+        for event, cb in list(self.registrations):
+            if event == "pre_run_cell":
+                if as_kwarg:
+                    cb(info=info)
+                elif with_arg:
+                    cb(info)
+                else:
+                    cb()
+
+
+class _FakeIPythonShell:
+    def __init__(self) -> None:
+        self.events = _FakeIPythonEvents()
+
+
+def _make_fake_ipython_module(shell: object) -> Any:
+    import types
+
+    mod = types.ModuleType("IPython")
+    mod.get_ipython = lambda: shell  # type: ignore[attr-defined]
+    return mod
+
+
+def test_ipython_hook_lazy_registration_and_zero_overhead_when_absent(tmp_path: Path) -> None:
+    proj = tmp_path / "nb_lazy"
+    proj.mkdir()
+    cfg = proj / "config.yaml"
+    cfg.write_text("!yamtype\nmodel:\n  lr: !float 0.01\n", encoding="utf-8")
+
+    # 1. When IPython is absent: never imported, watched_files stays empty, zero hooks
+    script_absent = f"""
+import sys
+import yamtype as yp
+from yamtype._runtime import _CACHE
+
+assert "IPython" not in sys.modules
+assert yp.model.lr == 0.01
+assert "IPython" not in sys.modules
+entry = _CACHE[({str(proj)!r}, None)]
+assert entry.watched_files == ()
+"""
+    env = dict(os.environ)
+    env["YAMTYPE_ROOT"] = str(proj)
+    env.pop("YAMTYPE_ENV", None)
+    proc_absent = subprocess.run(
+        [sys.executable, "-c", script_absent],
+        cwd=proj,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_absent.returncode == 0, proc_absent.stderr
+
+    # 2. When IPython IS in sys.modules: NO registration on import; registered lazily ONCE on load,
+    #    and firing pre_run_cell with unchanged files never re-opens config.yaml
+    script_ipython = f"""
+import sys, types
+from pathlib import Path
+
+cfg_resolved = str((Path({str(proj)!r}) / "config.yaml").resolve())
+opens = 0
+def hook(event, args):
+    global opens
+    if event == "open" and str(args[0]) == cfg_resolved:
+        opens += 1
+
+sys.addaudithook(hook)
+
+registrations = []
+class FakeEvents:
+    def register(self, event, cb):
+        registrations.append((event, cb))
+
+class FakeShell:
+    def __init__(self):
+        self.events = FakeEvents()
+
+shell = FakeShell()
+ip_mod = types.ModuleType("IPython")
+ip_mod.get_ipython = lambda: shell
+sys.modules["IPython"] = ip_mod
+
+import yamtype as yp
+
+# Zero registration and zero config I/O at import time!
+assert registrations == [], f"Hook registered eagerly on import: {{registrations}}"
+assert opens == 0, f"Unexpected config open on import: {{opens}}"
+
+# First config load registers pre_run_cell exactly once
+assert yp.model.lr == 0.01
+assert len(registrations) == 1
+assert registrations[0][0] == "pre_run_cell"
+opens_after_load = opens
+assert opens_after_load >= 1
+
+# Unchanged pre_run_cell hook is a no-op with zero YAML re-opens
+registrations[0][1](object())
+assert yp.model.lr == 0.01
+assert opens == opens_after_load
+
+# Subsequent reads & manual reload() do NOT register duplicate callbacks on the same shell
+yp.reload()
+yp.check()
+assert len(registrations) == 1
+"""
+    proc_ip = subprocess.run(
+        [sys.executable, "-c", script_ipython],
+        cwd=proj,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_ip.returncode == 0, proc_ip.stderr
+
+    # 3. Cold yp.check() before first attribute access ALSO registers hook lazily
+    script_cold_check = """
+import sys, types
+
+registrations = []
+class FakeEvents:
+    def register(self, event, cb):
+        registrations.append((event, cb))
+
+class FakeShell:
+    def __init__(self):
+        self.events = FakeEvents()
+
+shell = FakeShell()
+ip_mod = types.ModuleType("IPython")
+ip_mod.get_ipython = lambda: shell
+sys.modules["IPython"] = ip_mod
+
+import yamtype as yp
+
+assert registrations == []
+yp.check()
+assert len(registrations) == 1
+assert registrations[0][0] == "pre_run_cell"
+"""
+    proc_chk = subprocess.run(
+        [sys.executable, "-c", script_cold_check],
+        cwd=proj,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_chk.returncode == 0, proc_chk.stderr
+
+    # 4. When IPython is imported in a plain script (get_ipython() -> None): zero hooks & no watch
+    script_no_shell = f"""
+import sys, types
+
+ip_mod = types.ModuleType("IPython")
+ip_mod.get_ipython = lambda: None
+sys.modules["IPython"] = ip_mod
+
+import yamtype as yp
+from yamtype._runtime import _CACHE
+
+assert yp.model.lr == 0.01
+entry = _CACHE[({str(proj)!r}, None)]
+assert entry.watched_files == ()
+"""
+    proc_ns = subprocess.run(
+        [sys.executable, "-c", script_no_shell],
+        cwd=proj,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_ns.returncode == 0, proc_ns.stderr
+
+
+def test_ipython_pre_run_cell_auto_refresh_noop_overlays_settings_and_dotenv(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import yamtype._runtime as rt
+
+    proj = tmp_path / "nb_auto"
+    proj.mkdir()
+    cfg = proj / "config.yaml"
+    promos = proj / "promos.yaml"
+    overlay_prod = proj / "config.prod.yaml"
+    overlay_staging = proj / "config.staging.yaml"
+    yamtype_rc = proj / ".yamtype"
+    dotenv_path = proj / ".env"
+
+    cfg.write_text(
+        "!yamtype\nmodel:\n  lr: !float(0.0;1.0) 0.01\n"
+        "secrets:\n  workers: !env(int(1;64);default=4) NB_WORKERS\n",
+        encoding="utf-8",
+    )
+    promos.write_text("!yamtype(promos)\nbogof: !bool true\n", encoding="utf-8")
+    overlay_prod.write_text("model:\n  lr: 0.05\n", encoding="utf-8")
+    overlay_staging.write_text("model:\n  lr: 0.02\n", encoding="utf-8")
+
+    shell = _FakeIPythonShell()
+    monkeypatch.setitem(sys.modules, "IPython", _make_fake_ipython_module(shell))
+    monkeypatch.setenv("YAMTYPE_ROOT", str(proj))
+    monkeypatch.delenv("YAMTYPE_ENV", raising=False)
+    monkeypatch.delenv("YAMTYPE_DOTENV", raising=False)
+    monkeypatch.delenv("NB_WORKERS", raising=False)
+
+    # Initial load registers hook once
+    assert yp.model.lr == 0.01  # type: ignore[attr-defined]
+    assert yp.promos.bogof is True  # type: ignore[attr-defined]
+    assert len(shell.events.registrations) == 1
+    cache_key = (str(proj), None)
+    entry_before = rt._CACHE[cache_key]
+
+    # 1. No-op when unchanged (positional, keyword info=, and 0-arg IPython event invocations)
+    shell.events.trigger_pre_run_cell(info=object(), with_arg=True)
+    shell.events.trigger_pre_run_cell(info=object(), as_kwarg=True)
+    shell.events.trigger_pre_run_cell(with_arg=False)
+    assert rt._CACHE.get(cache_key) is entry_before
+
+    # 2. Editing a disabled .env file is a no-op (not watched when dotenv = false)
+    dotenv_path.write_text("NB_WORKERS=32\n", encoding="utf-8")
+    shell.events.trigger_pre_run_cell(info=object())
+    assert rt._CACHE.get(cache_key) is entry_before
+    assert yp.secrets.workers == 4  # type: ignore[attr-defined]
+
+    # 3. Editing base YAML with timestamp change (same byte size) invalidates cache
+    cfg.write_text(
+        "!yamtype\nmodel:\n  lr: !float(0.0;1.0) 0.09\n"
+        "secrets:\n  workers: !env(int(1;64);default=4) NB_WORKERS\n",
+        encoding="utf-8",
+    )
+    st = os.stat(cfg)
+    os.utime(cfg, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+    shell.events.trigger_pre_run_cell(info=object())
+    assert cache_key not in rt._CACHE
+    assert yp.model.lr == 0.09  # type: ignore[attr-defined]
+
+    # 4. Editing base YAML with size change at IDENTICAL mtime still invalidates cache
+    st_same = os.stat(cfg)
+    cfg.write_text(
+        "!yamtype\nmodel:\n  lr: !float(0.0;1.0) 0.12345\n"
+        "secrets:\n  workers: !env(int(1;64);default=4) NB_WORKERS\n",
+        encoding="utf-8",
+    )
+    os.utime(cfg, ns=(st_same.st_atime_ns, st_same.st_mtime_ns))
+    shell.events.trigger_pre_run_cell(info=object())
+    assert cache_key not in rt._CACHE
+    assert yp.model.lr == 0.12345  # type: ignore[attr-defined]
+
+    # 5. Editing secondary multi-file !yamtype(promos) invalidates cache
+    promos.write_text("!yamtype(promos)\nbogof: !bool false\n", encoding="utf-8")
+    st_p = os.stat(promos)
+    os.utime(promos, ns=(st_p.st_atime_ns, st_p.st_mtime_ns + 1_000_000_000))
+    shell.events.trigger_pre_run_cell(info=object())
+    assert yp.promos.bogof is False  # type: ignore[attr-defined]
+
+    # 6. Deleting secondary YAML file (disappeared) invalidates cache
+    promos.unlink()
+    shell.events.trigger_pre_run_cell(info=object())
+    assert cache_key not in rt._CACHE
+    with pytest.raises(AttributeError):
+        _ = yp.promos  # type: ignore[attr-defined]
+    assert yp.model.lr == 0.12345  # type: ignore[attr-defined]
+
+    # 7. Creating settings file (.yamtype with dotenv = true) invalidates cache & enables .env
+    yamtype_rc.write_text("dotenv = true\n", encoding="utf-8")
+    shell.events.trigger_pre_run_cell(info=object())
+    assert cache_key not in rt._CACHE
+    assert yp.secrets.workers == 32  # type: ignore[attr-defined]
+
+    # 8. Editing enabled .env file invalidates cache and bumps _cache_gen
+    gen_before = rt._cache_gen
+    dotenv_path.write_text("NB_WORKERS=64\n", encoding="utf-8")
+    st_env = os.stat(dotenv_path)
+    os.utime(dotenv_path, ns=(st_env.st_atime_ns, st_env.st_mtime_ns + 1_000_000_000))
+    shell.events.trigger_pre_run_cell(info=object())
+    assert cache_key not in rt._CACHE
+    assert rt._cache_gen > gen_before
+    assert yp.secrets.workers == 64  # type: ignore[attr-defined]
+
+    # 9. Deleting enabled .env file invalidates cache
+    dotenv_path.unlink()
+    shell.events.trigger_pre_run_cell(info=object())
+    assert cache_key not in rt._CACHE
+    assert yp.secrets.workers == 4  # type: ignore[attr-defined]
+
+    # 10. Deleting settings file (.yamtype) & editing pyproject.toml invalidate cache
+    yamtype_rc.unlink()
+    shell.events.trigger_pre_run_cell(info=object())
+    assert cache_key not in rt._CACHE
+    assert yp.model.lr == 0.12345  # type: ignore[attr-defined]
+
+    pyproject = proj / "pyproject.toml"
+    dotenv_path.write_text("NB_WORKERS=40\n", encoding="utf-8")
+    pyproject.write_text("[tool.yamtype]\ndotenv = true\n", encoding="utf-8")
+    shell.events.trigger_pre_run_cell(info=object())
+    assert cache_key not in rt._CACHE
+    assert yp.secrets.workers == 40  # type: ignore[attr-defined]
+
+    pyproject.write_text("[tool.yamtype]\ndotenv = false\n", encoding="utf-8")
+    st_py = os.stat(pyproject)
+    os.utime(pyproject, ns=(st_py.st_atime_ns, st_py.st_mtime_ns + 1_000_000_000))
+    shell.events.trigger_pre_run_cell(info=object())
+    assert cache_key not in rt._CACHE
+    assert yp.secrets.workers == 4  # type: ignore[attr-defined]
+    dotenv_path.unlink()
+    pyproject.unlink()
+    shell.events.trigger_pre_run_cell(info=object())
+
+    # 11. Active overlay edit, partial overlay creation, ambiguity, & disappearance invalidate;
+    #     inactive overlay edit is a no-op
+    promos.write_text("!yamtype(promos)\nbogof: !bool true\n", encoding="utf-8")
+    monkeypatch.setenv("YAMTYPE_ENV", "prod")
+    prod_key = (str(proj), "prod")
+    assert yp.model.lr == 0.05  # type: ignore[attr-defined]
+    assert yp.promos.bogof is True  # type: ignore[attr-defined]
+    prod_entry = rt._CACHE[prod_key]
+
+    overlay_staging.write_text("model:\n  lr: 0.77\n", encoding="utf-8")
+    st_st = os.stat(overlay_staging)
+    os.utime(overlay_staging, ns=(st_st.st_atime_ns, st_st.st_mtime_ns + 1_000_000_000))
+    shell.events.trigger_pre_run_cell(info=object())
+    assert rt._CACHE.get(prod_key) is prod_entry
+
+    # Creating a new partial overlay for promos.yaml invalidates cache & picks up override
+    promos_prod = proj / "promos.prod.yaml"
+    promos_prod.write_text("bogof: false\n", encoding="utf-8")
+    shell.events.trigger_pre_run_cell(info=object())
+    assert prod_key not in rt._CACHE
+    assert yp.promos.bogof is False  # type: ignore[attr-defined]
+    promos_prod.unlink()
+    promos.unlink()
+    shell.events.trigger_pre_run_cell(info=object())
+    assert yp.model.lr == 0.05  # type: ignore[attr-defined]
+
+    # Creating a conflicting .yml next to active .yaml overlay invalidates & surfaces E013
+    overlay_prod_yml = proj / "config.prod.yml"
+    overlay_prod_yml.write_text("model:\n  lr: 0.44\n", encoding="utf-8")
+    shell.events.trigger_pre_run_cell(info=object())
+    assert prod_key not in rt._CACHE
+    with pytest.raises(YamtypeError) as exc_e013:
+        _ = yp.model.lr  # type: ignore[attr-defined]
+    assert exc_e013.value.diagnostics[0].code == "E013"
+    overlay_prod_yml.unlink()
+    assert yp.model.lr == 0.05  # type: ignore[attr-defined]
+
+    overlay_prod.write_text("model:\n  lr: 0.35\n", encoding="utf-8")
+    st_ov = os.stat(overlay_prod)
+    os.utime(overlay_prod, ns=(st_ov.st_atime_ns, st_ov.st_mtime_ns + 1_000_000_000))
+    shell.events.trigger_pre_run_cell(info=object())
+    assert prod_key not in rt._CACHE
+    assert yp.model.lr == 0.35  # type: ignore[attr-defined]
+
+    overlay_prod.unlink()
+    shell.events.trigger_pre_run_cell(info=object())
+    assert prod_key not in rt._CACHE
+    with pytest.raises(YamtypeError) as exc_e012:
+        _ = yp.model.lr  # type: ignore[attr-defined]
+    assert exc_e012.value.diagnostics[0].code == "E012"
+
+    # 12. Broken YAML edit does NOT crash pre_run_cell itself; recovers automatically once fixed
+    monkeypatch.delenv("YAMTYPE_ENV", raising=False)
+    assert yp.model.lr == 0.12345  # type: ignore[attr-defined]
+    cfg.write_text("!yamtype\nmodel:\n  lr: !float(0.0;1.0) 99.0\n", encoding="utf-8")
+    st_bad = os.stat(cfg)
+    os.utime(cfg, ns=(st_bad.st_atime_ns, st_bad.st_mtime_ns + 2_000_000_000))
+    shell.events.trigger_pre_run_cell(info=object())  # must not raise
+    with pytest.raises(YamtypeError) as exc_bad:
+        _ = yp.model.lr  # type: ignore[attr-defined]
+    assert exc_bad.value.diagnostics[0].code == "E002"
+
+    cfg.write_text("!yamtype\nmodel:\n  lr: !float(0.0;1.0) 0.42\n", encoding="utf-8")
+    shell.events.trigger_pre_run_cell(info=object())
+    assert yp.model.lr == 0.42  # type: ignore[attr-defined]
+
+
+def test_ipython_pre_run_cell_chdir_safety_slotted_shell_and_error_resilience(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proj = tmp_path / "nb_chdir"
+    other = tmp_path / "nb_other"
+    proj.mkdir()
+    other.mkdir()
+    (proj / "pyproject.toml").write_text('[project]\nname = "nb"\n', encoding="utf-8")
+    cfg = proj / "config.yaml"
+    cfg.write_text("!yamtype\nmodel:\n  lr: !float(0.0;1.0) 0.1\n", encoding="utf-8")
+
+    # 1. chdir safety in subprocess with YAMTYPE_ROOT unset (both yp.model.lr and yp.check())
+    script = f"""
+import os, sys, types
+from pathlib import Path
+
+callbacks = []
+class FakeEvents:
+    def register(self, event, cb):
+        if event == "pre_run_cell":
+            callbacks.append(cb)
+
+class FakeShell:
+    def __init__(self):
+        self.events = FakeEvents()
+
+shell = FakeShell()
+ip_mod = types.ModuleType("IPython")
+ip_mod.get_ipython = lambda: shell
+sys.modules["IPython"] = ip_mod
+
+import yamtype as yp
+
+cfg = Path({str(cfg)!r})
+assert yp.model.lr == 0.1
+assert len(callbacks) == 1
+
+os.chdir({str(other)!r})
+cfg.write_text("!yamtype\\nmodel:\\n  lr: !float(0.0;1.0) 0.25\\n", encoding="utf-8")
+st = os.stat(cfg)
+os.utime(cfg, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+callbacks[0](object())
+assert yp.model.lr == 0.25
+
+cfg.write_text("!yamtype\\nmodel:\\n  lr: !float(0.0;1.0) 0.75\\n", encoding="utf-8")
+st2 = os.stat(cfg)
+os.utime(cfg, ns=(st2.st_atime_ns, st2.st_mtime_ns + 2_000_000_000))
+callbacks[0](object())
+yp.check()
+assert yp.model.lr == 0.75
+"""
+    env = dict(os.environ)
+    env.pop("YAMTYPE_ROOT", None)
+    env.pop("YAMTYPE_ENV", None)
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=proj,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+    # 2. Slotted (non-weakrefable) and unhashable shells register once without TypeError
+    class _SlottedShell:
+        __slots__ = ("events",)
+
+        def __init__(self) -> None:
+            self.events = _FakeIPythonEvents()
+
+    slotted = _SlottedShell()
+    monkeypatch.setitem(sys.modules, "IPython", _make_fake_ipython_module(slotted))
+    monkeypatch.setenv("YAMTYPE_ROOT", str(proj))
+    monkeypatch.delenv("YAMTYPE_ENV", raising=False)
+    assert yp.model.lr == 0.75  # type: ignore[attr-defined]
+    yp.reload()
+    assert len(slotted.events.registrations) == 1
+
+    class _UnhashableShell:
+        def __init__(self) -> None:
+            self.events = _FakeIPythonEvents()
+
+        def __eq__(self, other: object) -> bool:
+            return self is other
+
+        __hash__ = None  # type: ignore[assignment]
+
+    unhashable = _UnhashableShell()
+    monkeypatch.setitem(sys.modules, "IPython", _make_fake_ipython_module(unhashable))
+    yp.reload()
+    yp.reload()
+    assert len(unhashable.events.registrations) == 1
+
+    # 2b. Custom dotenv path (dotenv = ".env.local") is watched by pre_run_cell
+    (proj / ".yamtype").write_text('dotenv = ".env.local"\n', encoding="utf-8")
+    (proj / ".env.local").write_text("CUSTOM_NB_VAR=11\n", encoding="utf-8")
+    cfg.write_text(
+        "!yamtype\nmodel:\n  lr: !float(0.0;1.0) 0.75\n"
+        "secrets:\n  v: !env(int;default=1) CUSTOM_NB_VAR\n",
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("CUSTOM_NB_VAR", raising=False)
+    monkeypatch.delenv("YAMTYPE_DOTENV", raising=False)
+    shell_custom = _FakeIPythonShell()
+    monkeypatch.setitem(sys.modules, "IPython", _make_fake_ipython_module(shell_custom))
+    yp.reload()
+    assert yp.secrets.v == 11  # type: ignore[attr-defined]
+    custom_env = proj / ".env.local"
+    custom_env.write_text("CUSTOM_NB_VAR=22\n", encoding="utf-8")
+    st_c = os.stat(custom_env)
+    os.utime(custom_env, ns=(st_c.st_atime_ns, st_c.st_mtime_ns + 1_000_000_000))
+    import yamtype._runtime as rt
+
+    shell_custom.events.trigger_pre_run_cell(info=object())
+    assert (str(proj), None) not in rt._CACHE
+    assert yp.secrets.v == 22  # type: ignore[attr-defined]
+
+    # 3. Broken IPython get_ipython() / register() never breaks config loading
+    import types
+
+    bad_ip = types.ModuleType("IPython")
+
+    def _boom() -> object:
+        raise RuntimeError("broken get_ipython")
+
+    bad_ip.get_ipython = _boom  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "IPython", bad_ip)
+    yp.reload()
+    assert yp.model.lr == 0.75  # type: ignore[attr-defined]
+
+    class _BadEvents:
+        def register(self, event: str, cb: Any) -> None:
+            raise RuntimeError("broken register")
+
+    class _BadShell:
+        events = _BadEvents()
+
+    monkeypatch.setitem(sys.modules, "IPython", _make_fake_ipython_module(_BadShell()))
+    yp.reload()
+    assert yp.model.lr == 0.75  # type: ignore[attr-defined]

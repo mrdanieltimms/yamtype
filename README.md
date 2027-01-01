@@ -131,7 +131,8 @@ YAML 1.2 tags forbid whitespace and flow indicators (`, [ ] { }`). Tag parameter
 * **Every leaf value must be tagged (`E001`).** Untagged mappings are config sections; each `!yamtype` document root must be a YAML mapping (`E006`).
 * **Strict nulls (`E002`):** Only plain, unquoted `null` or `~` evaluates to `None`. Quoted `"null"` / `"~"` are literal strings. Empty/blank unquoted scalars (e.g. `foo: !str?` followed by newline) are always rejected.
 * **Duplicate keys (`E009`)** and **YAML aliases (`*ref`) / merge keys (`<<`) (`E011`)** are rejected.
-* **Strict section key & mount names (`E004`):** Identifiers must be NFKC-normalized, valid non-keyword Python identifiers, must not start with `_`, must not be named `keys` (preserves `dict(yp.section)`), and must not be named `check` at the top level.
+* **Strict section key & mount names (`E004`):** Identifiers must be NFKC-normalized, valid non-keyword Python identifiers, must not start with `_`, must not be named `keys` (preserves `dict(yp.section)`), and must not be named `check`, `reload`, or `to_dict` at the top level.
+* **Near-miss header warnings (`W001`):** YAML files whose leading tag looks like a typo for `!yamtype` (e.g. `!yamltype(...)`, `!YAMTYPE`, `!yam_type`) are ignored as non-yamtype files and flagged with `W001` in `yamtype check` (and `yp.check()`).
 
 ---
 
@@ -169,7 +170,7 @@ YAMTYPE_ENV=prod python app.py
 * Overlays must be untagged (`E008`) and may only reference keys defined in their base file (`E010`).
 * If `YAMTYPE_ENV` is set and matches **zero** overlay files across all discovered `!yamtype` files, loading fails loudly with `E012`.
 * Sibling files that carry their own `!yamtype` header (e.g., `app.worker.yaml` tagged `!yamtype(worker)` next to `app.yaml`) are treated as independent base files—never as overlays.
-* `yamtype check` validates **all** discovered `!yamtype` base files and **all** untagged sibling `<dir>/<stem>.*.<ext>` overlays regardless of whether `YAMTYPE_ENV` is set.
+* `yamtype check` validates **all** discovered `!yamtype` base files and **all** untagged sibling `<dir>/<stem>.*.<ext>` overlays regardless of whether `YAMTYPE_ENV` is set. Configure `environments = ["dev", "staging", "prod"]` in `.yamtype` or `[tool.yamtype]` to reject unlisted overlay names (like `config.prdo.yaml`) with `E014`.
 
 ---
 
@@ -180,14 +181,14 @@ YAMTYPE_ENV=prod python app.py
 1. If `YAMTYPE_ROOT` is set, `yamtype` uses `Path(YAMTYPE_ROOT).resolve()` and requires it to exist as a non-root directory (refusing filesystem root `/`). Setting `YAMTYPE_ROOT=""` fails closed (`FileNotFoundError`) instead of walking upward from CWD.
 2. Otherwise, `yamtype` walks upward from `Path.cwd()` to the nearest ancestor containing `.yamtype` or `pyproject.toml` (never scanning filesystem root `/`).
 3. `yamtype` recursively scans `<root>` for `*.yaml` and `*.yml` files sorted deterministically by POSIX relative path, using a fast leading-line pre-filter that skips any file whose first non-empty, non-`#` comment, non-`---` line does not start with `!yamtype`.
-4. Built-in directories are always pruned: `.git`, `.venv`, `venv`, `node_modules`, `__pycache__`, `.mypy_cache`, `.pytest_cache`, `.ruff_cache`, `build`, `dist`, `.tox`, `.nox`. Add extra relative paths via `exclude` in `<root>/.yamtype` (TOML) or `[tool.yamtype]` in `<root>/pyproject.toml`.
+4. Built-in directories are always pruned: all dot-folders (`.git`, `.venv`, `.ipynb_checkpoints`, `.claude`, `..*`, etc.), `venv`, `node_modules`, `__pycache__`, `build`, `dist`, `site-packages`, `dist-packages`, `tests`, `mlruns`, `mlartifacts`, `wandb`, any virtualenv directory (`pyvenv.cfg`, `conda-meta`, `bin/activate`), and any subfolder with its own `pyproject.toml`, `.yamtype`, or `.git`. Configure `include` (to scan only specific relative paths) or `exclude` (to skip additional paths) in `<root>/.yamtype` (TOML) or `[tool.yamtype]` in `<root>/pyproject.toml`.
 5. Relative `!path` values in any discovered file always resolve against `<root>` (the project root).
-6. Root resolution is cached on `(os.environ.get("YAMTYPE_ROOT"), os.environ.get("YAMTYPE_ENV"))`, so calling `os.chdir()` after initial load keeps working and tests can switch fixtures via `monkeypatch.setenv("YAMTYPE_ROOT", ...)` without any reset API.
+6. Root resolution is cached on `(os.environ.get("YAMTYPE_ROOT"), os.environ.get("YAMTYPE_ENV"))`, so calling `os.chdir()` after initial load keeps working and tests can switch fixtures via `monkeypatch.setenv("YAMTYPE_ROOT", ...)`. In interactive IPython / Jupyter notebooks, `yamtype` lazily registers a `pre_run_cell` hook on first config load (only when IPython is already loaded in `sys.modules`, keeping zero import-time I/O and zero overhead outside notebooks) that checks loaded YAML files, active overlays, settings files, and any enabled `.env` file before each cell and invalidates the cache automatically on edits or deletions. You can also call `yp.reload()` manually (for example after adding brand-new YAML files or in non-notebook processes), use `dir(yp)` / tab completion for live top-level autocomplete, and call `yp.to_dict()` (or `yp.to_dict(yp.model)`) to export a JSON-serializable nested `dict` with all `!env` values masked as `<$VAR_NAME>`.
 7. All loaded files (`!yamtype` configs, overlays, `.yamtype`, `pyproject.toml`, `.env`, and custom `dotenv` paths) must resolve inside `<root>` as regular files (supporting internal Kubernetes `..data` symlinks while ignoring/rejecting escaping symlinks and path traversal).
 
 ### `.env` Precedence & Settings (Opt-In by Default)
 
-`!env` resolves in strict order: **`os.environ` → optional `<root>/.env` fallback → percent-decoded `default=`**.
+`!env` resolves lazily in strict order: **`os.environ` → optional `<root>/.env` fallback → percent-decoded `default=`**, and automatically re-reads and re-validates whenever the underlying `os.environ` variable is set, modified, or deleted, or when `YAMTYPE_DOTENV` or an enabled `.env` file changes (so tests using `monkeypatch.setenv(...)` and runtime env updates always see the current value).
 
 To prevent stray `.env` files from ever being loaded accidentally in Docker, Kubernetes, Airflow, AWS, or GCP deployments, **`.env` loading is disabled by default (`dotenv = false`)**. When enabled, `yamtype`'s built-in `.env` parser never mutates `os.environ`, reads `.env` lazily only when a `!env` variable is absent from `os.environ`, supports multiline single/double-quoted PEM keys and JSON, and silently ignores a missing `.env` file.
 
@@ -196,7 +197,9 @@ Opt in for local development via `YAMTYPE_DOTENV=1` (or `true`/`yes`/`on`), or c
 ```toml
 [tool.yamtype]
 dotenv = false  # default: false | true | ".env.local" (overridden by YAMTYPE_DOTENV)
+include = ["configs", "src/pricing"]  # optional: scan only these relative paths
 exclude = ["archive", "fixtures"]
+environments = ["dev", "staging", "prod"]  # optional: reject unlisted overlay names (E014)
 ```
 
 `YAMTYPE_DOTENV` is parsed strictly (case-insensitive `0`/`false`/`no`/`off` always disables `.env`; `1`/`true`/`yes`/`on` enables `.env` locally; empty or unrecognized values fail closed with `E006`). Likewise, `YAMTYPE_ENV=""` fails closed with `E012`.
@@ -244,7 +247,7 @@ exclude = ["archive", "fixtures"]
 ### Kubernetes
 
 * Mount ConfigMaps and Secrets inside `YAMTYPE_ROOT`. `yamtype` supports Kubernetes `..data` internal symlinks (automatically pruning kubelet's `..*` snapshot directories during scanning) while rejecting any symlink escaping `YAMTYPE_ROOT`.
-* **ConfigMap / Secret rotation vs. process-lifetime cache:** `yamtype` caches the loaded config tree and resolved `!env` values per `(YAMTYPE_ROOT, YAMTYPE_ENV)` for the lifetime of the process (resetting only in forked children). Atomic `..data` rotations take effect on new processes / pod rollouts—trigger a rolling restart (e.g., via Reloader or config-hash pod annotations) when rotating mounted configs or secrets.
+* **ConfigMap / Secret rotation vs. process-lifetime cache:** Outside notebooks, `yamtype` caches the loaded YAML config tree per `(YAMTYPE_ROOT, YAMTYPE_ENV)` for the lifetime of the process (resetting in forked children or on `yp.reload()`). While `!env` bindings reactively re-read if `os.environ`, `YAMTYPE_DOTENV`, or a mounted `.env` file changes, atomic `..data` YAML ConfigMap rotations take effect on `yp.reload()` or new processes / pod rollouts—trigger a rolling restart (e.g., via Reloader or config-hash pod annotations) when rotating mounted configs or pod environment variables.
 
 ---
 
@@ -314,7 +317,7 @@ uv run yamtype sync --check
 | `E001` | Untagged leaf value |
 | `E002` | Value fails type, strict-null, or bound constraint (`!env` redacted to `<$VAR_NAME>`) |
 | `E003` | Invalid `!tag` syntax, malformed `!yamtype(...)` header, unknown tag, or malformed `%` escape in `default=` |
-| `E004` | Invalid Python identifier, leading `_`, `keys`, or top-level `check` (key or `!yamtype(<name>)` mount) |
+| `E004` | Invalid Python identifier, leading `_`, `keys`, or top-level `check`/`reload`/`to_dict` (key or `!yamtype(<name>)` mount) |
 | `E005` | Missing required `!env` variable |
 | `E006` | Malformed YAML/TOML syntax, non-mapping document root, invalid settings, or file containment/size error |
 | `E007` | Missing or stale `.pyi` stub (`yamtype sync --check`) |
@@ -324,6 +327,8 @@ uv run yamtype sync --check
 | `E011` | Unsupported YAML alias (`*`) or merge key (`<<`) |
 | `E012` | `YAMTYPE_ENV` set but matches zero untagged overlay files across all discovered base files |
 | `E013` | Cross-file namespace / top-level key collision or ambiguous `.yaml`+`.yml` overlay pair |
+| `E014` | Overlay file or active environment is not listed in configured `environments` |
+| `W001` | Warning: non-yamtype YAML file has a near-miss header tag (e.g. `!yamltype(...)`) |
 
 ---
 
@@ -343,7 +348,7 @@ Paste this block into your project's `AGENTS.md` or `CLAUDE.md` so coding agents
   - `!list(T;min=1)`, `!dict(K;V)`, `!env(int(1;64);default=4) VAR_NAME` (`default=` uses `%20` for spaces)
   - Append `?` for nullable values (`!str?`, `!env(str)?`); write explicit `null` or `~`, never a blank value.
 - **Overlays (`<stem>.<env>.yaml`):** Plain untagged YAML only—never put `!tags` in overlays and never add keys missing from the base file.
-- **Forbidden YAML:** No keys starting with `_`, no key named `keys`, no top-level `check`, no duplicate keys, no anchors/aliases (`*`) or merge keys (`<<`).
+- **Forbidden YAML:** No keys starting with `_`, no key named `keys`, no top-level `check`/`reload`/`to_dict`, no duplicate keys, no anchors/aliases (`*`) or merge keys (`<<`).
 - **After any config edit:** Run `yamtype check --json` (fix any reported errors) and then `yamtype sync` to refresh `.pyi` stubs before running `pyright`, `mypy`, or `ty`.
 ```
 

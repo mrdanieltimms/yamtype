@@ -1,17 +1,27 @@
 from __future__ import annotations
 
 import os
+import re
+import stat
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import BinaryIO, Literal
+from typing import BinaryIO, Literal, NamedTuple
 
-from ._env import MAX_CONFIG_FILE_BYTES, is_existing_non_dir, open_safe_regular_file
+from ._env import (
+    MAX_CONFIG_FILE_BYTES,
+    check_not_symlink_loop,
+    is_existing_non_dir,
+    is_valid_env_name,
+    open_safe_regular_file,
+)
 from ._grammar import Diagnostic
 
 EnvSource = Literal["YAMTYPE_ENV", "--env"]
 
 _PREFILTER_CHUNK_BYTES: int = 4096
+_MAX_HEADER_TOKEN_BYTES: int = 64
 _YAML_SUFFIXES: tuple[str, str] = (".yaml", ".yml")
+_NEAR_MISS_STEM_RE = re.compile(r"^!+([A-Za-z0-9_-]+)")
 
 DEFAULT_PRUNED_DIRS: frozenset[str] = frozenset(
     {
@@ -27,6 +37,12 @@ DEFAULT_PRUNED_DIRS: frozenset[str] = frozenset(
         "dist",
         ".tox",
         ".nox",
+        "site-packages",
+        "dist-packages",
+        "tests",
+        "mlruns",
+        "mlartifacts",
+        "wandb",
     }
 )
 
@@ -80,53 +96,201 @@ def find_config_root(root_env: str | UseEnvironType | None = USE_ENVIRON) -> Pat
     )
 
 
+def _damerau_levenshtein(a: str, b: str) -> int:
+    """Compute optimal string alignment (Damerau-Levenshtein) edit distance."""
+    if a == b:
+        return 0
+    len_a, len_b = len(a), len(b)
+    if len_a == 0:
+        return len_b
+    if len_b == 0:
+        return len_a
+    d = [[0] * (len_b + 1) for _ in range(len_a + 1)]
+    for i in range(len_a + 1):
+        d[i][0] = i
+    for j in range(len_b + 1):
+        d[0][j] = j
+    for i in range(1, len_a + 1):
+        for j in range(1, len_b + 1):
+            cost = 0 if a[i - 1] == b[j - 1] else 1
+            best = min(
+                d[i - 1][j] + 1,
+                d[i][j - 1] + 1,
+                d[i - 1][j - 1] + cost,
+            )
+            if i > 1 and j > 1 and a[i - 1] == b[j - 2] and a[i - 2] == b[j - 1]:
+                best = min(best, d[i - 2][j - 2] + 1)
+            d[i][j] = best
+    return d[len_a][len_b]
+
+
+def _is_near_miss_yamtype_header(token: str) -> bool:
+    """Return True if a non-!yamtype leading tag token looks like a typo for !yamtype."""
+    if not token.startswith("!") or token.startswith(("!yamtype", "!<")):
+        return False
+    match = _NEAR_MISS_STEM_RE.match(token)
+    if match is None:
+        return False
+    stem = match.group(1)
+    norm = stem.lower().replace("-", "").replace("_", "")
+    if norm == "yamtype":
+        return True
+    if not (5 <= len(norm) <= 10):
+        return False
+    dist = _damerau_levenshtein(norm, "yamtype")
+    if dist <= 1:
+        return True
+    return dist == 2 and ("yam" in norm or "yml" in norm or norm.startswith("ya"))
+
+
+def _suggest_closest_env(env_name: str, allowed: Sequence[str]) -> str | None:
+    if not allowed:
+        return None
+    target = env_name.casefold()
+    best_match: str | None = None
+    best_dist: int | None = None
+    for cand in allowed:
+        dist = _damerau_levenshtein(target, cand.casefold())
+        max_dist = 1 if len(cand) <= 3 else 2
+        if dist <= max_dist and (best_dist is None or dist < best_dist):
+            best_dist = dist
+            best_match = cand
+    return best_match
+
+
+class _HeaderInspection(NamedTuple):
+    kind: Literal["yamtype", "near_miss", "plain"]
+    tag: str | None = None
+    line: int | None = None
+    col: int | None = None
+
+
+class NearMissHeader(NamedTuple):
+    """A non-yamtype YAML file whose leading tag looks like a typo for !yamtype."""
+
+    path: Path
+    rel_path: str
+    tag: str
+    line: int
+    col: int
+
+
+class DiscoveryResult(NamedTuple):
+    """Discovered !yamtype base files along with any near-miss header warnings."""
+
+    base_files: tuple[Path, ...]
+    near_misses: tuple[NearMissHeader, ...]
+
+
+def _extract_header_token(rest: bytes) -> str:
+    limit = min(len(rest), _MAX_HEADER_TOKEN_BYTES)
+    end = 0
+    while end < limit:
+        b = rest[end]
+        if b <= 0x20 or b == 0x7F or b == 0x23:  # whitespace, control, DEL, '#'
+            break
+        end += 1
+    return rest[:end].decode("utf-8", errors="replace")
+
+
+def _has_header_token_terminator(rest: bytes) -> bool:
+    if len(rest) >= _MAX_HEADER_TOKEN_BYTES:
+        return True
+    return any(b <= 0x20 or b == 0x7F or b == 0x23 for b in rest)
+
+
+def _classify_header_token(rest: bytes, *, line_no: int, col: int) -> _HeaderInspection:
+    if rest.startswith(b"!yamtype"):
+        return _HeaderInspection("yamtype", line=line_no, col=col)
+    if not rest.startswith(b"!"):
+        return _HeaderInspection("plain")
+    token = _extract_header_token(rest)
+    if _is_near_miss_yamtype_header(token):
+        return _HeaderInspection("near_miss", tag=token, line=line_no, col=col)
+    return _HeaderInspection("plain")
+
+
 def _classify_prefilter_line(
     line: bytes,
     *,
     saw_doc_start: bool,
-) -> Literal["skip", "doc_start", "match", "reject"]:
-    stripped = line.strip(b" \t")
-    if not stripped or stripped.startswith(b"#"):
-        return "skip"
-    if not saw_doc_start and (
-        line == b"%YAML"
-        or line.startswith((b"%YAML ", b"%YAML\t"))
-        or line == b"%TAG"
-        or line.startswith((b"%TAG ", b"%TAG\t"))
+    leading_ws: int,
+    dashes_ws: int = 0,
+    line_no: int,
+) -> tuple[Literal["skip", "doc_start", "done"], _HeaderInspection]:
+    ws = len(line) - len(line.lstrip(b" \t"))
+    rest = line[ws:]
+    if not rest or rest.startswith(b"#"):
+        return "skip", _HeaderInspection("plain")
+    at_col_zero = leading_ws == 0 and ws == 0
+    if (
+        not saw_doc_start
+        and at_col_zero
+        and (
+            line == b"%YAML"
+            or line.startswith((b"%YAML ", b"%YAML\t"))
+            or line == b"%TAG"
+            or line.startswith((b"%TAG ", b"%TAG\t"))
+        )
     ):
-        return "skip"
-    if not saw_doc_start and (line == b"---" or line.startswith((b"--- ", b"---\t"))):
-        rest = line[3:].lstrip(b" \t")
-        if not rest or rest.startswith(b"#"):
-            return "doc_start"
-        return "match" if rest.startswith(b"!yamtype") else "reject"
-    return "match" if stripped.startswith(b"!yamtype") else "reject"
+        return "skip", _HeaderInspection("plain")
+    if (
+        not saw_doc_start
+        and at_col_zero
+        and (line == b"---" or line.startswith((b"--- ", b"---\t")))
+    ):
+        after_dashes = line[3:]
+        ws_after = len(after_dashes) - len(after_dashes.lstrip(b" \t"))
+        doc_rest = after_dashes[ws_after:]
+        if not doc_rest or doc_rest.startswith(b"#"):
+            return "doc_start", _HeaderInspection("plain")
+        return "done", _classify_header_token(
+            doc_rest, line_no=line_no, col=1 + 3 + dashes_ws + ws_after
+        )
+    return "done", _classify_header_token(rest, line_no=line_no, col=1 + leading_ws + ws)
 
 
-def stream_has_yamtype_header(
+def _inspect_header_stream(
     fh: BinaryIO,
     max_bytes: int = MAX_CONFIG_FILE_BYTES,
-) -> bool:
+) -> _HeaderInspection:
     total_read = 0
     first_chunk = True
     saw_doc_start = False
     in_discarded_line = False
+    prev_cr = False
+    line_no = 1
+    leading_ws = 0
+    dashes_ws = 0
     buf = b""
 
     while True:
         remaining = max_bytes - total_read
         chunk = fh.read(min(_PREFILTER_CHUNK_BYTES, remaining)) if remaining > 0 else b""
         if not chunk:
-            return (
-                bool(buf)
-                and not in_discarded_line
-                and _classify_prefilter_line(buf, saw_doc_start=saw_doc_start) == "match"
-            )
+            if buf and not in_discarded_line:
+                action, inspection = _classify_prefilter_line(
+                    buf,
+                    saw_doc_start=saw_doc_start,
+                    leading_ws=leading_ws,
+                    dashes_ws=dashes_ws,
+                    line_no=line_no,
+                )
+                if action == "done":
+                    return inspection
+            return _HeaderInspection("plain")
+
         total_read += len(chunk)
         if first_chunk:
             first_chunk = False
             if chunk.startswith(b"\xef\xbb\xbf"):
                 chunk = chunk[3:]
+        if prev_cr:
+            prev_cr = False
+            if chunk.startswith(b"\n"):
+                chunk = chunk[1:]
+        if chunk.endswith(b"\r"):
+            prev_cr = True
         chunk = chunk.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
 
         if in_discarded_line:
@@ -135,56 +299,87 @@ def stream_has_yamtype_header(
                 continue
             chunk = chunk[nl_idx + 1 :]
             in_discarded_line = False
+            line_no += 1
+            leading_ws = 0
+            dashes_ws = 0
 
         buf += chunk
 
         while b"\n" in buf:
             line, buf = buf.split(b"\n", 1)
-            result = _classify_prefilter_line(line, saw_doc_start=saw_doc_start)
-            if result == "match":
-                return True
-            if result == "reject":
-                return False
-            if result == "doc_start":
+            action, inspection = _classify_prefilter_line(
+                line,
+                saw_doc_start=saw_doc_start,
+                leading_ws=leading_ws,
+                dashes_ws=dashes_ws,
+                line_no=line_no,
+            )
+            if action == "done":
+                return inspection
+            if action == "doc_start":
                 saw_doc_start = True
+            line_no += 1
+            leading_ws = 0
+            dashes_ws = 0
 
         if buf:
-            partial = buf.lstrip(b" \t")
+            ws = len(buf) - len(buf.lstrip(b" \t"))
+            partial = buf[ws:]
             if not partial:
-                buf = b" "
+                leading_ws += len(buf)
+                buf = b""
                 continue
             if partial.startswith(b"#"):
                 buf = b""
+                leading_ws = 0
+                dashes_ws = 0
                 in_discarded_line = True
                 continue
-            if not saw_doc_start and buf.startswith((b"%YAML ", b"%YAML\t", b"%TAG ", b"%TAG\t")):
-                buf = b""
-                in_discarded_line = True
-                continue
-            if not saw_doc_start and (
-                b"%YAML".startswith(buf) or b"%TAG".startswith(buf) or b"---".startswith(buf)
-            ):
-                continue
-            if not saw_doc_start and buf.startswith((b"--- ", b"---\t")):
-                rest = buf[3:].lstrip(b" \t")
-                if rest.startswith(b"!yamtype"):
-                    return True
-                if rest.startswith(b"#"):
-                    saw_doc_start = True
+            at_col_zero = leading_ws == 0 and ws == 0
+            if not saw_doc_start and at_col_zero:
+                if buf.startswith((b"%YAML ", b"%YAML\t", b"%TAG ", b"%TAG\t")):
                     buf = b""
                     in_discarded_line = True
                     continue
-                if not rest:
-                    buf = b"--- "
+                if b"%YAML".startswith(buf) or b"%TAG".startswith(buf) or b"---".startswith(buf):
                     continue
-                if b"!yamtype".startswith(rest):
-                    continue
-                return False
+                if buf.startswith((b"--- ", b"---\t")):
+                    after_dashes = buf[3:]
+                    ws_after = len(after_dashes) - len(after_dashes.lstrip(b" \t"))
+                    doc_rest = after_dashes[ws_after:]
+                    if doc_rest.startswith(b"#"):
+                        saw_doc_start = True
+                        buf = b""
+                        dashes_ws = 0
+                        in_discarded_line = True
+                        continue
+                    if not doc_rest:
+                        if ws_after > 1024:
+                            dashes_ws += ws_after - 1
+                            buf = b"--- "
+                        continue
+                    doc_col = 1 + 3 + dashes_ws + ws_after
+                    if doc_rest.startswith(b"!yamtype"):
+                        return _HeaderInspection("yamtype", line=line_no, col=doc_col)
+                    if doc_rest.startswith(b"!"):
+                        if _has_header_token_terminator(doc_rest):
+                            return _classify_header_token(doc_rest, line_no=line_no, col=doc_col)
+                        continue
+                    return _HeaderInspection("plain")
             if partial.startswith(b"!yamtype"):
-                return True
-            if b"!yamtype".startswith(partial):
+                return _HeaderInspection("yamtype", line=line_no, col=1 + leading_ws + ws)
+            if partial.startswith(b"!"):
+                if _has_header_token_terminator(partial):
+                    return _classify_header_token(partial, line_no=line_no, col=1 + leading_ws + ws)
                 continue
-            return False
+            return _HeaderInspection("plain")
+
+
+def stream_has_yamtype_header(
+    fh: BinaryIO,
+    max_bytes: int = MAX_CONFIG_FILE_BYTES,
+) -> bool:
+    return _inspect_header_stream(fh, max_bytes=max_bytes).kind == "yamtype"
 
 
 class _ExcludeMatcher:
@@ -194,9 +389,35 @@ class _ExcludeMatcher:
 
     def __init__(self, resolved_root: Path, exclude: Sequence[str]) -> None:
         self._resolved_root = resolved_root
-        self._exact: frozenset[str] = frozenset(exclude)
-        cf_map: dict[str, list[str]] = {}
+        expanded: list[str] = []
+        seen: set[str] = set()
         for item in exclude:
+            if item not in seen:
+                seen.add(item)
+                expanded.append(item)
+            if "/" in item:
+                # Resolve symlinked parent directories under root (without resolving leaf symlinks)
+                # so rules like `exclude = ["linked_dir/skip.yaml"]` apply when walking via
+                # `include = ["linked_dir"]` (whose target dir is resolved under root).
+                candidate = resolved_root / item
+                try:
+                    check_not_symlink_loop(candidate.parent)
+                    resolved_parent = candidate.parent.resolve(strict=True)
+                    if resolved_parent != candidate.parent:
+                        check_not_symlink_loop(resolved_parent)
+                except (OSError, RuntimeError, ValueError):
+                    continue
+                if not resolved_parent.is_relative_to(resolved_root):
+                    continue
+                canon_parent = _canonicalize_case_under_root(resolved_parent, resolved_root)
+                resolved_rel = (canon_parent / candidate.name).relative_to(resolved_root).as_posix()
+                if resolved_rel not in seen:
+                    seen.add(resolved_rel)
+                    expanded.append(resolved_rel)
+
+        self._exact: frozenset[str] = frozenset(expanded)
+        cf_map: dict[str, list[str]] = {}
+        for item in expanded:
             cf_map.setdefault(item.casefold(), []).append(item)
         self._casefold_map: dict[str, tuple[str, ...]] = {k: tuple(v) for k, v in cf_map.items()}
 
@@ -234,6 +455,25 @@ class _ExcludeMatcher:
         return False
 
 
+def _inspect_yamtype_header_detailed(
+    path: Path,
+    resolved_root: Path,
+) -> tuple[Literal["yamtype", "near_miss", "plain", "unreadable", "skip"], _HeaderInspection]:
+    """Classify a candidate YAML path under resolved_root without leaking outside-root files."""
+    opened = open_safe_regular_file(path, resolved_root, label="YAML file", root_resolved=True)
+    if opened.fh is None:
+        status: Literal["unreadable", "skip"] = (
+            "unreadable" if opened.is_contained_regular else "skip"
+        )
+        return status, _HeaderInspection("plain")
+    try:
+        with opened.fh:
+            insp = _inspect_header_stream(opened.fh)
+            return insp.kind, insp
+    except OSError:
+        return "unreadable", _HeaderInspection("plain")
+
+
 def _inspect_yamtype_header(
     path: Path,
     resolved_root: Path,
@@ -246,36 +486,157 @@ def _inspect_yamtype_header(
       - 'unreadable': contained regular file that could not be opened/read (e.g. EACCES)
       - 'skip': escaping symlink, broken symlink, symlink loop, or non-regular file
     """
-    opened = open_safe_regular_file(path, resolved_root, label="YAML file", root_resolved=True)
-    if opened.fh is None:
-        return "unreadable" if opened.is_contained_regular else "skip"
-    try:
-        with opened.fh:
-            return "yamtype" if stream_has_yamtype_header(opened.fh) else "plain"
-    except OSError:
-        return "unreadable"
+    status, _ = _inspect_yamtype_header_detailed(path, resolved_root)
+    return "plain" if status == "near_miss" else status
 
 
-def discover_yamtype_files(
+def _is_venv_dir(directory: Path) -> bool:
+    """Return True if directory looks like a Python or Conda virtual environment."""
+    if is_existing_non_dir(directory / "pyvenv.cfg"):
+        return True
+    conda_meta = directory / "conda-meta"
+    if not conda_meta.is_symlink() and conda_meta.is_dir():
+        return True
+    for bin_name, scripts in (
+        ("bin", ("activate",)),
+        ("Scripts", ("activate", "activate.bat", "Activate.ps1")),
+    ):
+        bin_dir = directory / bin_name
+        if not bin_dir.is_symlink() and any(is_existing_non_dir(bin_dir / s) for s in scripts):
+            return True
+    return False
+
+
+def _effective_include_file(candidate: Path, resolved_target: Path, resolved_root: Path) -> Path:
+    return _canonicalize_case_under_root(
+        (candidate.parent.resolve(strict=True) / candidate.name)
+        if candidate.is_symlink()
+        else resolved_target,
+        resolved_root,
+    )
+
+
+def _should_prune_subdir(
+    cur_dir: Path,
+    dirname: str,
+    rel_dir_prefix: str,
+    matcher: _ExcludeMatcher,
+) -> bool:
+    if dirname.startswith(".") or dirname in DEFAULT_PRUNED_DIRS:
+        return True
+    if matcher.is_excluded(f"{rel_dir_prefix}{dirname}"):
+        return True
+    subdir = cur_dir / dirname
+    if subdir.is_symlink():
+        return True
+    return _has_root_marker(subdir) or _is_venv_dir(subdir) or os.path.lexists(subdir / ".git")
+
+
+def validate_include_paths(
     config_root: Path,
-    *,
-    exclude: Sequence[str] = (),
-) -> tuple[Path, ...]:
-    """Recursively discover !yamtype-tagged *.yaml/*.yml files sorted by POSIX relative path."""
+    include: Sequence[str],
+) -> list[Diagnostic]:
+    """Validate configured `include` paths exist as contained files/dirs under config_root."""
     resolved_root = config_root.resolve()
-    matcher = _ExcludeMatcher(resolved_root, exclude)
-    found: list[tuple[str, Path]] = []
+    diags: list[Diagnostic] = []
+    for rel_entry in include:
+        candidate = resolved_root / rel_entry
+        try:
+            check_not_symlink_loop(candidate)
+            resolved_target = candidate.resolve(strict=True)
+            if resolved_target != candidate:
+                check_not_symlink_loop(resolved_target)
+        except FileNotFoundError:
+            diags.append(
+                Diagnostic(
+                    code="E006",
+                    message=(
+                        f"Configured 'include' path {rel_entry!r} does not exist "
+                        f"under project root {resolved_root}"
+                    ),
+                    file=str(candidate),
+                )
+            )
+            continue
+        except (OSError, RuntimeError, ValueError):
+            diags.append(
+                Diagnostic(
+                    code="E006",
+                    message=(
+                        f"Failed to resolve configured 'include' path {rel_entry!r}: "
+                        "broken symlink, symlink loop, or inaccessible path"
+                    ),
+                    file=str(candidate),
+                )
+            )
+            continue
+        if not resolved_target.is_relative_to(resolved_root):
+            diags.append(
+                Diagnostic(
+                    code="E006",
+                    message=(
+                        f"Refusing to scan configured 'include' path {rel_entry!r}: "
+                        "path resolves outside project root"
+                    ),
+                    file=str(candidate),
+                )
+            )
+            continue
+        try:
+            st = os.stat(resolved_target)
+        except OSError:
+            diags.append(
+                Diagnostic(
+                    code="E006",
+                    message=f"Failed to stat configured 'include' path {rel_entry!r}",
+                    file=str(candidate),
+                )
+            )
+            continue
+        if not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)):
+            diags.append(
+                Diagnostic(
+                    code="E006",
+                    message=(
+                        f"Configured 'include' path {rel_entry!r} is neither a regular file "
+                        "nor a directory"
+                    ),
+                    file=str(candidate),
+                )
+            )
+            continue
+        if stat.S_ISREG(st.st_mode):
+            effective_file = _effective_include_file(candidate, resolved_target, resolved_root)
+            if not effective_file.name.endswith(_YAML_SUFFIXES):
+                diags.append(
+                    Diagnostic(
+                        code="E006",
+                        message=(
+                            f"Configured 'include' file {rel_entry!r} must have a "
+                            "'.yaml' or '.yml' extension"
+                        ),
+                        file=str(candidate),
+                    )
+                )
+    return diags
 
-    for dirpath, dirnames, filenames in os.walk(resolved_root, topdown=True, followlinks=False):
+
+def _scan_dir_for_yamtype(
+    start_dir: Path,
+    resolved_root: Path,
+    matcher: _ExcludeMatcher,
+    seen_rel: set[str],
+    found: list[tuple[str, Path]],
+    near_misses: list[tuple[str, NearMissHeader]],
+) -> None:
+    for dirpath, dirnames, filenames in os.walk(start_dir, topdown=True, followlinks=False):
         cur_dir = Path(dirpath)
         rel_dir = cur_dir.relative_to(resolved_root)
         rel_dir_prefix = "" if rel_dir == Path(".") else rel_dir.as_posix() + "/"
 
         kept_dirs: list[str] = []
         for d in sorted(dirnames):
-            if d in DEFAULT_PRUNED_DIRS or d.startswith(".."):
-                continue
-            if matcher.is_excluded(f"{rel_dir_prefix}{d}"):
+            if _should_prune_subdir(cur_dir, d, rel_dir_prefix, matcher):
                 continue
             kept_dirs.append(d)
         dirnames[:] = kept_dirs
@@ -284,14 +645,152 @@ def discover_yamtype_files(
             if not fname.endswith(_YAML_SUFFIXES):
                 continue
             rel_file_posix = f"{rel_dir_prefix}{fname}"
-            if matcher.is_excluded(rel_file_posix):
+            if rel_file_posix in seen_rel or matcher.is_excluded(rel_file_posix):
                 continue
+            seen_rel.add(rel_file_posix)
             candidate = cur_dir / fname
-            if _inspect_yamtype_header(candidate, resolved_root) == "yamtype":
+            status, insp = _inspect_yamtype_header_detailed(candidate, resolved_root)
+            if status == "yamtype":
                 found.append((rel_file_posix, candidate))
+            elif status == "near_miss" and insp.tag is not None:
+                near_misses.append(
+                    (
+                        rel_file_posix,
+                        NearMissHeader(
+                            path=candidate,
+                            rel_path=rel_file_posix,
+                            tag=insp.tag,
+                            line=insp.line or 1,
+                            col=insp.col or 1,
+                        ),
+                    )
+                )
+
+
+def _same_lstat_entry(first: Path, second: Path) -> bool:
+    try:
+        st1 = os.lstat(first)
+        st2 = os.lstat(second)
+    except OSError:
+        return False
+    return st1.st_ino != 0 and os.path.samestat(st1, st2)
+
+
+def _canonicalize_case_under_root(path: Path, resolved_root: Path) -> Path:
+    """Resolve real on-disk component casing under resolved_root (handles case-insensitive FS)."""
+    try:
+        rel_parts = path.relative_to(resolved_root).parts
+    except ValueError:
+        return path
+    cur = resolved_root
+    for part in rel_parts:
+        candidate = cur / part
+        matched: str | None = None
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    if entry.name == part:
+                        matched = entry.name
+                        break
+                    if entry.name.casefold() == part.casefold() and _same_lstat_entry(
+                        Path(entry.path), candidate
+                    ):
+                        matched = entry.name
+                        break
+        except OSError:
+            return path
+        cur = cur / (matched if matched is not None else part)
+    return cur
+
+
+def discover_yamtype_files_detailed(
+    config_root: Path,
+    *,
+    exclude: Sequence[str] = (),
+    include: Sequence[str] | None = None,
+) -> DiscoveryResult:
+    """Recursively discover !yamtype-tagged *.yaml/*.yml files and near-miss headers."""
+    resolved_root = config_root.resolve()
+    matcher = _ExcludeMatcher(resolved_root, exclude)
+    seen_rel: set[str] = set()
+    found: list[tuple[str, Path]] = []
+    near_misses: list[tuple[str, NearMissHeader]] = []
+
+    if include is None:
+        _scan_dir_for_yamtype(resolved_root, resolved_root, matcher, seen_rel, found, near_misses)
+    else:
+        for rel_entry in include:
+            if matcher.is_excluded(rel_entry):
+                continue
+            candidate = resolved_root / rel_entry
+            try:
+                check_not_symlink_loop(candidate)
+                resolved_target = candidate.resolve(strict=True)
+                if resolved_target != candidate:
+                    check_not_symlink_loop(resolved_target)
+            except (OSError, RuntimeError, ValueError):
+                continue
+            if not resolved_target.is_relative_to(resolved_root):
+                continue
+            try:
+                st = os.stat(resolved_target)
+            except OSError:
+                continue
+            if stat.S_ISDIR(st.st_mode):
+                walk_root = _canonicalize_case_under_root(resolved_target, resolved_root)
+                rel_walk = walk_root.relative_to(resolved_root).as_posix()
+                if rel_walk != "." and matcher.is_excluded(rel_walk):
+                    continue
+                _scan_dir_for_yamtype(
+                    walk_root, resolved_root, matcher, seen_rel, found, near_misses
+                )
+            elif stat.S_ISREG(st.st_mode):
+                effective_file = _effective_include_file(candidate, resolved_target, resolved_root)
+                if not effective_file.name.endswith(_YAML_SUFFIXES):
+                    continue
+                rel_file_posix = rel_posix_under_root(
+                    effective_file, resolved_root, root_resolved=True
+                )
+                if rel_file_posix in seen_rel or matcher.is_excluded(rel_file_posix):
+                    continue
+                seen_rel.add(rel_file_posix)
+                status, insp = _inspect_yamtype_header_detailed(effective_file, resolved_root)
+                if status == "yamtype":
+                    found.append((rel_file_posix, effective_file))
+                elif status == "near_miss" and insp.tag is not None:
+                    near_misses.append(
+                        (
+                            rel_file_posix,
+                            NearMissHeader(
+                                path=effective_file,
+                                rel_path=rel_file_posix,
+                                tag=insp.tag,
+                                line=insp.line or 1,
+                                col=insp.col or 1,
+                            ),
+                        )
+                    )
 
     found.sort(key=lambda pair: pair[0])
-    return tuple(path for _, path in found)
+    near_misses.sort(key=lambda pair: pair[0])
+    return DiscoveryResult(
+        base_files=tuple(path for _, path in found),
+        near_misses=tuple(nm for _, nm in near_misses),
+    )
+
+
+def discover_yamtype_files(
+    config_root: Path,
+    *,
+    exclude: Sequence[str] = (),
+    include: Sequence[str] | None = None,
+) -> tuple[Path, ...]:
+    """Recursively discover !yamtype-tagged *.yaml/*.yml files sorted by POSIX relative path."""
+    return discover_yamtype_files_detailed(
+        config_root,
+        exclude=exclude,
+        include=include,
+    ).base_files
 
 
 def _same_existing_file(first: Path, second: Path) -> bool:
@@ -302,16 +801,7 @@ def _same_existing_file(first: Path, second: Path) -> bool:
 
 
 def _is_valid_env_name(env_name: str) -> bool:
-    if not env_name:
-        return False
-    return not (
-        "\x00" in env_name
-        or "/" in env_name
-        or "\\" in env_name
-        or ".." in env_name
-        or env_name.startswith(".")
-        or env_name.endswith(".")
-    )
+    return is_valid_env_name(env_name)
 
 
 def normalize_path_for_root(path: Path, resolved_root: Path) -> Path | None:
@@ -498,6 +988,38 @@ def _e012_missing_overlay(
     return Diagnostic(code="E012", message=msg, file=str(resolved_root))
 
 
+def _format_allowed_envs_suffix(env_name: str, allowed_environments: Sequence[str]) -> str:
+    if not allowed_environments:
+        return "'environments' is configured as empty (no overlays allowed)"
+    listed = ", ".join(repr(e) for e in allowed_environments)
+    suggestion = _suggest_closest_env(env_name, allowed_environments)
+    hint = f" (did you mean {suggestion!r}?)" if suggestion is not None else ""
+    return f"allowed environments: ({listed}){hint}"
+
+
+def _e014_unlisted_active_env(
+    active_env: str,
+    allowed_environments: Sequence[str],
+    env_source: EnvSource,
+    config_root: Path,
+) -> Diagnostic:
+    suffix = _format_allowed_envs_suffix(active_env, allowed_environments)
+    prefix = f"--env {active_env!r}" if env_source == "--env" else f"YAMTYPE_ENV={active_env!r}"
+    msg = f"{prefix} is not in configured environments; {suffix}"
+    return Diagnostic(code="E014", message=msg, file=str(config_root))
+
+
+def _e014_unlisted_overlay_file(
+    cand_rel: str,
+    env_part: str,
+    allowed_environments: Sequence[str],
+    cand_path: Path,
+) -> Diagnostic:
+    suffix = _format_allowed_envs_suffix(env_part, allowed_environments)
+    msg = f"Overlay '{cand_rel}' has unlisted environment {env_part!r}; {suffix}"
+    return Diagnostic(code="E014", message=msg, file=str(cand_path))
+
+
 def resolve_active_overlays(
     base_files: Sequence[Path],
     active_env: str,
@@ -506,6 +1028,7 @@ def resolve_active_overlays(
     exclude: Sequence[str] = (),
     scanned_overlays: Mapping[Path, Sequence[tuple[str, str, Path]]] | None = None,
     env_source: EnvSource = "YAMTYPE_ENV",
+    allowed_environments: Sequence[str] | None = None,
 ) -> tuple[dict[Path, Path], list[Diagnostic]]:
     """Resolve matching untagged overlay files for the active environment across all base files."""
     if active_env == "":
@@ -514,6 +1037,11 @@ def resolve_active_overlays(
         return {}, [_e012_invalid_env(active_env, env_source, config_root)]
 
     resolved_root = config_root.resolve()
+    if allowed_environments is not None and active_env not in allowed_environments:
+        return {}, [
+            _e014_unlisted_active_env(active_env, allowed_environments, env_source, resolved_root)
+        ]
+
     per_base = (
         scanned_overlays
         if scanned_overlays is not None
@@ -525,7 +1053,11 @@ def resolve_active_overlays(
     for base_path in base_files:
         matches: list[tuple[str, Path]] = []
         for cand_rel, env_part, cand_path in per_base.get(base_path, ()):
-            if _env_matches_overlay(base_path.stem, cand_path, env_part, active_env):
+            if allowed_environments is not None:
+                is_match = env_part == active_env
+            else:
+                is_match = _env_matches_overlay(base_path.stem, cand_path, env_part, active_env)
+            if is_match:
                 matches.append((cand_rel, cand_path))
 
         if len(matches) > 1:
@@ -565,14 +1097,16 @@ def discover_overlays_by_base(
     *,
     exclude: Sequence[str] = (),
     scanned_overlays: Mapping[Path, Sequence[tuple[str, str, Path]]] | None = None,
+    allowed_environments: Sequence[str] | None = None,
 ) -> tuple[dict[Path, tuple[Path, ...]], list[Diagnostic]]:
-    """Return sibling untagged overlays mapped per discovered base file, plus ambiguity errors."""
+    """Return sibling untagged overlays mapped per discovered base file, plus overlay errors."""
     resolved_root = config_root.resolve()
     per_base = (
         scanned_overlays
         if scanned_overlays is not None
         else scan_overlays_by_base(resolved_root, base_files, exclude=exclude)
     )
+    allowed_set = frozenset(allowed_environments) if allowed_environments is not None else None
     result: dict[Path, tuple[Path, ...]] = {}
     diags: list[Diagnostic] = []
 
@@ -581,6 +1115,11 @@ def discover_overlays_by_base(
         seen_envs: list[tuple[str, str]] = []
         base_rel = rel_posix_under_root(base_path, resolved_root, root_resolved=True)
         for cand_rel, env_part, cand_path in items:
+            if allowed_set is not None and env_part not in allowed_set:
+                assert allowed_environments is not None
+                diags.append(
+                    _e014_unlisted_overlay_file(cand_rel, env_part, allowed_environments, cand_path)
+                )
             conflict_rel: str | None = None
             for prev_rel, prev_env in seen_envs:
                 if _env_matches_overlay(base_path.stem, cand_path, env_part, prev_env):
@@ -602,13 +1141,14 @@ def discover_overlays(
     *,
     base_files: Sequence[Path] | None = None,
     exclude: Sequence[str] = (),
+    include: Sequence[str] | None = None,
 ) -> tuple[Path, ...]:
     """Return all sibling untagged overlays across discovered base files in sorted POSIX order."""
     resolved_root = config_root.resolve()
     bases = (
         tuple(base_files)
         if base_files is not None
-        else discover_yamtype_files(resolved_root, exclude=exclude)
+        else discover_yamtype_files(resolved_root, exclude=exclude, include=include)
     )
     by_base, _ = discover_overlays_by_base(resolved_root, bases, exclude=exclude)
     all_overlays: list[tuple[str, Path]] = []

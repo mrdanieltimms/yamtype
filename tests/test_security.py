@@ -311,6 +311,151 @@ def test_critical1_sentry_mapping_traversal_and_unexpected_exception_clear_local
     _assert_sentry_clean(exc_boom.value)
 
 
+def test_critical1_reactive_env_update_to_invalid_value_zero_leaks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Mutating a resolved !env var to an invalid value must leak neither old nor new secret."""
+    import pickle
+
+    import yamtype as yp
+
+    old_secret = "OLD_VALID_SECRET_CANARY_ALPHA_12345"
+    new_bad_secret = "BAD_SHORT"
+    old_port_secret = "8080"
+    new_bad_port = "INVALID_PORT_SECRET_CANARY_98765"
+    unrelated_dotenv_secret = "UNRELATED_DOTENV_CANARY_ZZZ"
+
+    _write_cfg(
+        tmp_path / "config.yaml",
+        (
+            "secrets:\n"
+            "  token: !env(str(min=20)) REACTIVE_SEC_TOKEN\n"
+            "  port: !env(int(1;65535)) REACTIVE_SEC_PORT\n"
+        ),
+    )
+    _write(tmp_path / ".yamtype", "dotenv = true\n")
+    _write(
+        tmp_path / ".env",
+        f"REACTIVE_SEC_PORT={old_port_secret}\nOTHER_KEY={unrelated_dotenv_secret}\n",
+    )
+
+    monkeypatch.setenv("YAMTYPE_ROOT", str(tmp_path))
+    monkeypatch.delenv("YAMTYPE_ENV", raising=False)
+    monkeypatch.delenv("YAMTYPE_DOTENV", raising=False)
+    monkeypatch.setenv("REACTIVE_SEC_TOKEN", old_secret)
+    monkeypatch.delenv("REACTIVE_SEC_PORT", raising=False)
+
+    # 1. Resolve valid secrets first so both _EnvCells populate their internal _cache
+    assert yp.secrets.token == old_secret  # type: ignore[attr-defined]
+    assert yp.secrets.port == 8080  # type: ignore[attr-defined]
+
+    # 2. Mutate os.environ secret to an invalid value -> E002 with zero leaks of old OR new secret
+    monkeypatch.setenv("REACTIVE_SEC_TOKEN", new_bad_secret)
+    with pytest.raises(YamtypeError) as exc_env:
+        _ = yp.secrets.token  # type: ignore[attr-defined]
+    assert exc_env.value.diagnostics[0].code == "E002"
+    assert exc_env.value.diagnostics[0].value == "<$REACTIVE_SEC_TOKEN>"
+    _assert_no_secret_in_exception(exc_env.value, new_bad_secret, old_secret)
+
+    node_repr = repr(yp.secrets)  # type: ignore[attr-defined]
+    assert old_secret not in node_repr
+    assert new_bad_secret not in node_repr
+    blob = pickle.dumps(yp.secrets)  # type: ignore[attr-defined]
+    assert old_secret.encode("utf-8") not in blob
+    assert new_bad_secret.encode("utf-8") not in blob
+
+    # 3. Mutate .env file from valid port to invalid secret -> E002 with zero leaks
+    dotenv_path = tmp_path / ".env"
+    _write(
+        dotenv_path,
+        f"REACTIVE_SEC_PORT={new_bad_port}\nOTHER_KEY={unrelated_dotenv_secret}\n",
+    )
+    st = os.stat(dotenv_path)
+    os.utime(dotenv_path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+    with pytest.raises(YamtypeError) as exc_dotenv:
+        _ = yp.secrets.port  # type: ignore[attr-defined]
+    assert exc_dotenv.value.diagnostics[0].code == "E002"
+    assert exc_dotenv.value.diagnostics[0].value == "<$REACTIVE_SEC_PORT>"
+    _assert_no_secret_in_exception(
+        exc_dotenv.value, new_bad_port, old_port_secret, unrelated_dotenv_secret
+    )
+
+    # 3b. Re-resolve a valid .env secret, then corrupt .env (unclosed quote & invalid UTF-8)
+    #     -> E006 with zero leaks of old valid secret, new malformed secret, or unrelated secret
+    _write(
+        dotenv_path,
+        f"REACTIVE_SEC_PORT=7070\nOTHER_KEY={unrelated_dotenv_secret}\n",
+    )
+    st_ok = os.stat(dotenv_path)
+    os.utime(dotenv_path, ns=(st_ok.st_atime_ns, st_ok.st_mtime_ns + 2_000_000_000))
+    assert yp.secrets.port == 7070  # type: ignore[attr-defined]
+
+    unclosed_secret = "UNCLOSED_REACTIVE_SECRET_CANARY_555"
+    _write(
+        dotenv_path,
+        f'REACTIVE_SEC_PORT="{unclosed_secret}\nOTHER_KEY={unrelated_dotenv_secret}\n',
+    )
+    st_syn = os.stat(dotenv_path)
+    os.utime(dotenv_path, ns=(st_syn.st_atime_ns, st_syn.st_mtime_ns + 3_000_000_000))
+    with pytest.raises(YamtypeError) as exc_syntax:
+        _ = yp.secrets.port  # type: ignore[attr-defined]
+    assert exc_syntax.value.diagnostics[0].code == "E006"
+    _assert_no_secret_in_exception(
+        exc_syntax.value, unclosed_secret, "7070", unrelated_dotenv_secret
+    )
+
+    dotenv_path.write_bytes(
+        f"OTHER_KEY={unrelated_dotenv_secret}\nREACTIVE_SEC_PORT=".encode() + b"\xff\xfe\n"
+    )
+    st_utf8 = os.stat(dotenv_path)
+    os.utime(dotenv_path, ns=(st_utf8.st_atime_ns, st_utf8.st_mtime_ns + 4_000_000_000))
+    with pytest.raises(YamtypeError) as exc_utf8:
+        _ = yp.secrets.port  # type: ignore[attr-defined]
+    assert exc_utf8.value.diagnostics[0].code == "E006"
+    _assert_no_secret_in_exception(exc_utf8.value, unrelated_dotenv_secret)
+
+    # 3c. Unexpected exception after validate_scalar_text() succeeds in _try_resolve_env_scalar
+    #     must NOT leave res (containing the plaintext secret) in stack-frame f_locals
+    import yamtype._validator as val_mod
+
+    post_val_secret = "POST_VALIDATE_SECRET_CANARY_77777"
+    monkeypatch.setenv("REACTIVE_SEC_TOKEN", post_val_secret)
+
+    def _boom_hash(_raw: str) -> bytes:
+        raise RuntimeError("injected hash failure")
+
+    monkeypatch.setattr(val_mod, "_hash_env_raw", _boom_hash)
+    with pytest.raises(RuntimeError) as exc_post_val:
+        _ = yp.secrets.token  # type: ignore[attr-defined]
+    tb = exc_post_val.value.__traceback__
+    seen_try_frame = False
+    while tb is not None:
+        fname = tb.tb_frame.f_code.co_filename
+        if "yamtype" in fname and "tests" not in fname:
+            if tb.tb_frame.f_code.co_name == "_try_resolve_env_scalar":
+                seen_try_frame = True
+            for local_name, local_val in tb.tb_frame.f_locals.items():
+                assert post_val_secret not in repr(local_val), (
+                    f"Secret leaked in {tb.tb_frame.f_code.co_name}.{local_name}"
+                )
+        tb = tb.tb_next
+    assert seen_try_frame
+    monkeypatch.undo()
+
+    # Restore env for step 4
+    monkeypatch.setenv("YAMTYPE_ROOT", str(tmp_path))
+    monkeypatch.delenv("YAMTYPE_ENV", raising=False)
+    monkeypatch.delenv("YAMTYPE_DOTENV", raising=False)
+
+    # 4. Recover cleanly when env vars return to valid values
+    recovered_secret = "RECOVERED_VALID_SECRET_CANARY_54321"
+    monkeypatch.setenv("REACTIVE_SEC_TOKEN", recovered_secret)
+    monkeypatch.setenv("REACTIVE_SEC_PORT", "9090")
+    assert yp.secrets.token == recovered_secret  # type: ignore[attr-defined]
+    assert yp.secrets.port == 9090  # type: ignore[attr-defined]
+
+
 # ---------------------------------------------------------------------------
 # CRITICAL-2: PathSpec symlink loop RuntimeError & _RedactedEnvMap protection
 # ---------------------------------------------------------------------------

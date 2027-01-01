@@ -10,7 +10,7 @@ from collections.abc import Iterator, Mapping
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import BinaryIO, NamedTuple, NoReturn, cast
 
-from ._grammar import Diagnostic, raise_yamtype_error
+from ._grammar import Diagnostic, YamtypeError, raise_yamtype_error
 
 MAX_CONFIG_FILE_BYTES: int = 10 * 1024 * 1024  # 10 MiB
 
@@ -321,11 +321,10 @@ def parse_dotenv(text: str) -> dict[str, str]:
     return parsed
 
 
-def parse_dotenv_env_flag() -> bool | None:
-    """Strictly parse YAMTYPE_DOTENV; return None if unset, bool if valid, else E006."""
-    if "YAMTYPE_DOTENV" not in os.environ:
+def _parse_dotenv_flag_str(raw: str | None) -> bool | None:
+    """Strictly parse a raw YAMTYPE_DOTENV value; None if unset, bool if valid, else E006."""
+    if raw is None:
         return None
-    raw = os.environ["YAMTYPE_DOTENV"]
     lowered = raw.lower()
     if lowered in _DOTENV_FALSE_VALUES:
         return False
@@ -335,6 +334,11 @@ def parse_dotenv_env_flag() -> bool | None:
         f"Invalid YAMTYPE_DOTENV={raw!r}: "
         "expected one of '0'/'false'/'no'/'off' or '1'/'true'/'yes'/'on'"
     )
+
+
+def parse_dotenv_env_flag() -> bool | None:
+    """Strictly parse YAMTYPE_DOTENV; return None if unset, bool if valid, else E006."""
+    return _parse_dotenv_flag_str(os.environ.get("YAMTYPE_DOTENV"))
 
 
 def _validate_dotenv_target(
@@ -380,31 +384,61 @@ def _read_and_parse_toml(
     return data, None
 
 
+def is_valid_env_name(env_name: str) -> bool:
+    """Return True if env_name is a syntactically valid overlay environment identifier."""
+    if not env_name:
+        return False
+    return not (
+        "\x00" in env_name
+        or "/" in env_name
+        or "\\" in env_name
+        or ".." in env_name
+        or env_name.startswith(".")
+        or env_name.endswith(".")
+    )
+
+
 class ProjectSettings(NamedTuple):
     """Project-level settings loaded from <root>/.yamtype or [tool.yamtype] in pyproject.toml."""
 
     dotenv: bool | str = False
     exclude: tuple[str, ...] = ()
+    include: tuple[str, ...] | None = None
+    environments: tuple[str, ...] | None = None
 
 
-def _parse_exclude_setting(raw: object, path: Path) -> tuple[str, ...]:
+def _parse_rel_path_list_setting(
+    raw: object,
+    path: Path,
+    setting_name: str,
+    *,
+    allow_empty: bool,
+) -> tuple[str, ...]:
     if not isinstance(raw, list):
         _raise_e006(
-            f"Invalid 'exclude' setting in {path.name}: expected a list of relative path strings",
+            f"Invalid '{setting_name}' setting in {path.name}: "
+            "expected a list of relative path strings",
             file=str(path),
         )
     raw_list = cast(list[object], raw)
+    if not allow_empty and not raw_list:
+        _raise_e006(
+            f"Invalid '{setting_name}' setting in {path.name}: "
+            f"list must not be empty (omit '{setting_name}' to scan the project root)",
+            file=str(path),
+        )
     normalized: list[str] = []
     seen: set[str] = set()
     for item in raw_list:
         if not isinstance(item, str) or not item.strip():
             _raise_e006(
-                f"Invalid 'exclude' entry in {path.name}: expected non-empty relative path string",
+                f"Invalid '{setting_name}' entry in {path.name}: "
+                "expected non-empty relative path string",
                 file=str(path),
             )
         if "\x00" in item:
             _raise_e006(
-                f"Invalid 'exclude' entry in {path.name}: path contains null byte",
+                f"Invalid '{setting_name}' entry in {path.name}: path contains null byte",
                 file=str(path),
             )
         if (
@@ -414,7 +448,7 @@ def _parse_exclude_setting(raw: object, path: Path) -> tuple[str, ...]:
             or bool(PureWindowsPath(item).drive)
         ):
             _raise_e006(
-                f"Invalid 'exclude' entry {item!r} in {path.name}: "
+                f"Invalid '{setting_name}' entry {item!r} in {path.name}: "
                 "must be a relative path inside project root",
                 file=str(path),
             )
@@ -422,13 +456,13 @@ def _parse_exclude_setting(raw: object, path: Path) -> tuple[str, ...]:
         raw_parts = [p for p in posix_raw.split("/") if p not in ("", ".")]
         if any(p == ".." for p in raw_parts):
             _raise_e006(
-                f"Invalid 'exclude' entry {item!r} in {path.name}: "
+                f"Invalid '{setting_name}' entry {item!r} in {path.name}: "
                 "'..' path traversal is not allowed",
                 file=str(path),
             )
         if not raw_parts:
             _raise_e006(
-                f"Invalid 'exclude' entry {item!r} in {path.name}: "
+                f"Invalid '{setting_name}' entry {item!r} in {path.name}: "
                 "must name a relative file or directory inside project root",
                 file=str(path),
             )
@@ -437,6 +471,34 @@ def _parse_exclude_setting(raw: object, path: Path) -> tuple[str, ...]:
             seen.add(rel_posix)
             normalized.append(rel_posix)
     return tuple(normalized)
+
+
+def _parse_environments_setting(raw: object, path: Path) -> tuple[str, ...]:
+    if not isinstance(raw, list):
+        _raise_e006(
+            f"Invalid 'environments' setting in {path.name}: "
+            "expected a list of environment name strings",
+            file=str(path),
+        )
+    raw_list = cast(list[object], raw)
+    envs: list[str] = []
+    seen: set[str] = set()
+    for item in raw_list:
+        if (
+            not isinstance(item, str)
+            or not item.strip()
+            or any(ch.isspace() for ch in item)
+            or not is_valid_env_name(item)
+        ):
+            _raise_e006(
+                f"Invalid 'environments' entry {item!r} in {path.name}: "
+                "expected a non-empty environment name without path separators or whitespace",
+                file=str(path),
+            )
+        if item not in seen:
+            seen.add(item)
+            envs.append(item)
+    return tuple(envs)
 
 
 def _resolve_dotenv_candidate(
@@ -455,6 +517,9 @@ def _resolve_dotenv_candidate(
     return candidate
 
 
+_KNOWN_SETTINGS_KEYS: frozenset[str] = frozenset({"dotenv", "exclude", "include", "environments"})
+
+
 def _parse_settings_from_toml(path: Path, config_root: Path, *, nested: bool) -> ProjectSettings:
     raw_data, err_msg = _read_and_parse_toml(path, config_root)
     if err_msg is not None or raw_data is None:
@@ -470,6 +535,15 @@ def _parse_settings_from_toml(path: Path, config_root: Path, *, nested: bool) ->
         if not isinstance(yamtype_tbl, Mapping):
             return ProjectSettings()
         section = cast(Mapping[str, object], yamtype_tbl)
+
+    unknown_keys = sorted(k for k in section if k not in _KNOWN_SETTINGS_KEYS)
+    if unknown_keys:
+        listed = ", ".join(repr(k) for k in unknown_keys)
+        allowed = ", ".join(sorted(_KNOWN_SETTINGS_KEYS))
+        _raise_e006(
+            f"Unknown setting(s) {listed} in {path.name}; valid settings are: {allowed}",
+            file=str(path),
+        )
 
     dotenv_val: bool | str = False
     if "dotenv" in section:
@@ -487,9 +561,26 @@ def _parse_settings_from_toml(path: Path, config_root: Path, *, nested: bool) ->
 
     exclude_val: tuple[str, ...] = ()
     if "exclude" in section:
-        exclude_val = _parse_exclude_setting(section["exclude"], path)
+        exclude_val = _parse_rel_path_list_setting(
+            section["exclude"], path, "exclude", allow_empty=True
+        )
 
-    return ProjectSettings(dotenv=dotenv_val, exclude=exclude_val)
+    include_val: tuple[str, ...] | None = None
+    if "include" in section:
+        include_val = _parse_rel_path_list_setting(
+            section["include"], path, "include", allow_empty=False
+        )
+
+    environments_val: tuple[str, ...] | None = None
+    if "environments" in section:
+        environments_val = _parse_environments_setting(section["environments"], path)
+
+    return ProjectSettings(
+        dotenv=dotenv_val,
+        exclude=exclude_val,
+        include=include_val,
+        environments=environments_val,
+    )
 
 
 def load_project_settings(config_root: Path) -> ProjectSettings:
@@ -512,9 +603,19 @@ def load_dotenv_setting(config_root: Path) -> bool | str:
     return load_project_settings(config_root).dotenv
 
 
-def resolve_dotenv_path(config_root: Path, dotenv_setting: bool | str) -> Path | None:
-    """Return the .env file path to consult, or None if disabled."""
-    env_flag = parse_dotenv_env_flag()
+class _UnsetDotenvFlagType:
+    """Sentinel type indicating dotenv_file_signature should read YAMTYPE_DOTENV itself."""
+
+
+_UNSET_DOTENV_FLAG = _UnsetDotenvFlagType()
+
+
+def _resolve_dotenv_path_with_flag(
+    config_root: Path,
+    dotenv_setting: bool | str,
+    raw_flag: str | None,
+) -> Path | None:
+    env_flag = _parse_dotenv_flag_str(raw_flag)
     if env_flag is False or (env_flag is None and dotenv_setting is False):
         return None
     if isinstance(dotenv_setting, str):
@@ -522,6 +623,13 @@ def resolve_dotenv_path(config_root: Path, dotenv_setting: bool | str) -> Path |
     candidate = config_root / ".env"
     _validate_dotenv_target(config_root, candidate)
     return candidate
+
+
+def resolve_dotenv_path(config_root: Path, dotenv_setting: bool | str) -> Path | None:
+    """Return the .env file path to consult, or None if disabled."""
+    return _resolve_dotenv_path_with_flag(
+        config_root, dotenv_setting, os.environ.get("YAMTYPE_DOTENV")
+    )
 
 
 def _read_and_parse_dotenv(
@@ -556,6 +664,103 @@ def load_dotenv_map(config_root: Path, dotenv_setting: bool | str) -> Mapping[st
     return env_map
 
 
+def _stat_dotenv_path(dotenv_path: Path) -> tuple[object, ...] | None:
+    try:
+        if not os.path.lexists(dotenv_path):
+            return ("missing", str(dotenv_path))
+        lst = os.lstat(dotenv_path)
+        st = os.stat(dotenv_path)
+    except OSError:
+        return None
+    return (
+        "file",
+        str(dotenv_path),
+        st.st_dev,
+        st.st_ino,
+        st.st_size,
+        st.st_mtime_ns,
+        st.st_ctime_ns,
+        st.st_mode,
+        lst.st_dev,
+        lst.st_ino,
+        lst.st_mtime_ns,
+        lst.st_ctime_ns,
+        lst.st_mode,
+    )
+
+
+def dotenv_file_signature(
+    config_root: Path,
+    dotenv_setting: bool | str,
+    *,
+    raw_flag: str | _UnsetDotenvFlagType | None = _UNSET_DOTENV_FLAG,
+) -> tuple[object, ...] | None:
+    """Return a stat signature for the active .env target, or None if uncacheable/erroring."""
+    flag_val: str | None = (
+        os.environ.get("YAMTYPE_DOTENV") if isinstance(raw_flag, _UnsetDotenvFlagType) else raw_flag
+    )
+    try:
+        dotenv_path = _resolve_dotenv_path_with_flag(config_root, dotenv_setting, flag_val)
+    except YamtypeError:
+        return None
+    if dotenv_path is None:
+        return ("disabled",)
+    return _stat_dotenv_path(dotenv_path)
+
+
+def lookup_dotenv_raw_with_sig(
+    var_name: str,
+    config_root: Path,
+    dotenv_setting: bool | str,
+    dotenv_map: Mapping[str, str] | None = None,
+) -> tuple[bool, str | None, tuple[object, ...] | None]:
+    """Look up var_name from .env fallback only, returning (found, raw_val, secret-free fp).
+
+    Reads YAMTYPE_DOTENV once and never re-consults os.environ[var_name] so concurrent
+    environment mutations cannot cause ABA cache poisoning.
+    """
+    env_file_map: Mapping[str, str] | None = None
+    raw_val: str | None = None
+    try:
+        if dotenv_map is not None:
+            env_file_map = dotenv_map
+            if var_name in env_file_map:
+                raw_val = env_file_map[var_name]
+                return True, raw_val, None
+            return False, None, None
+
+        raw_flag = os.environ.get("YAMTYPE_DOTENV")
+        dotenv_path = _resolve_dotenv_path_with_flag(config_root, dotenv_setting, raw_flag)
+        if dotenv_path is None:
+            return False, None, ("fallback", raw_flag, ("disabled",))
+
+        sig_before = _stat_dotenv_path(dotenv_path)
+        if sig_before is not None and sig_before[0] == "missing":
+            return False, None, ("fallback", raw_flag, sig_before)
+
+        if not os.path.lexists(dotenv_path):
+            return False, None, ("fallback", raw_flag, ("missing", str(dotenv_path)))
+
+        env_file_map, err_msg = _read_and_parse_dotenv(dotenv_path, config_root)
+        if err_msg is not None or env_file_map is None:
+            _raise_e006(err_msg or "Failed to read .env file", file=str(dotenv_path))
+
+        sig_after = _stat_dotenv_path(dotenv_path)
+        fp = (
+            ("fallback", raw_flag, sig_before)
+            if (sig_before is not None and sig_before == sig_after)
+            else None
+        )
+        if var_name in env_file_map:
+            raw_val = env_file_map[var_name]
+            return True, raw_val, fp
+        return False, None, fp
+    finally:
+        dotenv_map = None
+        env_file_map = None
+        raw_val = None
+
+
 def lookup_env_raw(
     var_name: str,
     config_root: Path,
@@ -564,9 +769,11 @@ def lookup_env_raw(
 ) -> tuple[bool, str | None]:
     """Resolve raw env value with precedence: os.environ -> .env fallback."""
     env_file_map: Mapping[str, str] | None = None
+    raw_val: str | None = None
     try:
-        if var_name in os.environ:
-            return True, os.environ[var_name]
+        raw_val = os.environ.get(var_name)
+        if raw_val is not None:
+            return True, raw_val
         env_file_map = (
             dotenv_map if dotenv_map is not None else load_dotenv_map(config_root, dotenv_setting)
         )
@@ -576,3 +783,4 @@ def lookup_env_raw(
     finally:
         dotenv_map = None
         env_file_map = None
+        raw_val = None

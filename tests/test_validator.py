@@ -624,3 +624,93 @@ def test_project_settings_exclude_parsing_and_validation(tmp_path: Path) -> None
     with pytest.raises(YamtypeError) as exc_blank_dotenv:
         resolve_dotenv_path(tmp_path, "   ")
     assert exc_blank_dotenv.value.diagnostics[0].code == "E006"
+
+
+def test_project_settings_include_and_environments_parsing_and_validation(tmp_path: Path) -> None:
+    (tmp_path / "pyproject.toml").write_text(
+        "[tool.yamtype]\n"
+        'include = ["configs/", "./src\\\\pricing", "configs"]\n'
+        'environments = ["dev", "staging", "prod", "dev"]\n',
+        encoding="utf-8",
+    )
+    settings = load_project_settings(tmp_path)
+    assert settings == ProjectSettings(
+        dotenv=False,
+        exclude=(),
+        include=("configs", "src/pricing"),
+        environments=("dev", "staging", "prod"),
+    )
+
+    # Empty environments list is valid (forbids all overlays)
+    (tmp_path / ".yamtype").write_text("environments = []\n", encoding="utf-8")
+    assert load_project_settings(tmp_path) == ProjectSettings(
+        dotenv=False,
+        exclude=(),
+        include=None,
+        environments=(),
+    )
+
+    # Invalid include and environments values fail closed with E006
+    bad_toml_cases = [
+        "include = []\n",
+        'include = "configs"\n',
+        "include = [123]\n",
+        'include = [""]\n',
+        'include = ["."]\n',
+        'include = ["/etc"]\n',
+        'include = ["../outside"]\n',
+        'environments = "prod"\n',
+        "environments = [123]\n",
+        'environments = [""]\n',
+        'environments = ["   "]\n',
+        'environments = ["prod "]\n',
+        'environments = ["a/b"]\n',
+        'environments = ["a\\\\b"]\n',
+        'environments = [".."]\n',
+        'environments = [".prod"]\n',
+        'environments = ["prod."]\n',
+        'environments = ["bad\\u0000env"]\n',
+        'enviroments = ["dev", "prod"]\n',
+        'includes = ["configs"]\n',
+    ]
+    for bad_toml in bad_toml_cases:
+        (tmp_path / ".yamtype").write_text(bad_toml, encoding="utf-8")
+        with pytest.raises(YamtypeError) as exc_info:
+            load_project_settings(tmp_path)
+        assert exc_info.value.diagnostics[0].code == "E006", f"Failed on {bad_toml!r}"
+
+    # Unknown setting inside [tool.yamtype] in pyproject.toml also fails closed with E006
+    (tmp_path / ".yamtype").unlink()
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.yamtype]\nenviroments = ["dev", "prod"]\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(YamtypeError) as exc_unknown_py:
+        load_project_settings(tmp_path)
+    assert exc_unknown_py.value.diagnostics[0].code == "E006"
+    assert "enviroments" in exc_unknown_py.value.diagnostics[0].message
+
+
+def test_datetime_hour_and_offset_boundaries(tmp_path: Path) -> None:
+    _write_cfg(
+        tmp_path,
+        """
+max_valid: !datetime 2026-12-30T23:59:59.999999+23:59
+min_valid: !datetime 2026-12-30T00:00:00-23:59
+""",
+    )
+    loaded = load_config_ir(root_env=str(tmp_path), env_name=None)
+    assert len(loaded.root.entries) == 2
+
+    for bad in (
+        "x: !datetime 2026-12-30T24:00:00Z",
+        "x: !datetime 2026-12-30T24:00:00",
+        "x: !datetime 2026-12-30T23:60:00Z",
+        "x: !datetime 2026-12-30T23:59:60Z",
+        "x: !datetime 2026-12-30T12:00:00+24:00",
+        "x: !datetime 2026-12-30T12:00:00-24:00",
+        "x: !datetime 2026-12-30T12:00:00+01:60",
+    ):
+        _write_cfg(tmp_path, bad + "\n")
+        res = check_project(root_env=str(tmp_path), env_name=None)
+        assert [d.code for d in res.diagnostics] == ["E002"], f"Expected E002 for {bad!r}"

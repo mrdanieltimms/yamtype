@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import math
+import os
 import re
 import unicodedata
 from collections.abc import Callable, Mapping
@@ -11,7 +13,7 @@ from urllib.parse import urlsplit
 
 from ruamel.yaml.nodes import MappingNode, Node, ScalarNode, SequenceNode
 
-from ._env import check_not_symlink_loop, lookup_env_raw
+from ._env import check_not_symlink_loop, dotenv_file_signature, lookup_dotenv_raw_with_sig
 from ._grammar import (
     FLOAT_RE,
     INT_RE,
@@ -389,19 +391,65 @@ def validate_env_default(
     return None
 
 
+def _hash_env_raw(raw_val: str) -> bytes:
+    """Hash a raw env value into a one-way digest without leaving raw_val on caller frames."""
+    try:
+        return hashlib.sha256(raw_val.encode("utf-8", errors="surrogatepass")).digest()
+    finally:
+        raw_val = ""
+
+
+def current_env_fingerprint(
+    var_name: str,
+    config_root: Path,
+    dotenv_setting: bool | str,
+) -> tuple[object, ...] | None:
+    """Return a secret-free fingerprint for the current env source of var_name, or None."""
+    raw_val: str | None = None
+    try:
+        raw_val = os.environ.get(var_name)
+        if raw_val is not None:
+            return ("env", _hash_env_raw(raw_val))
+        raw_flag = os.environ.get("YAMTYPE_DOTENV")
+        sig = dotenv_file_signature(config_root, dotenv_setting, raw_flag=raw_flag)
+        if sig is None:
+            return None
+        return ("fallback", raw_flag, sig)
+    finally:
+        raw_val = None
+
+
 def _try_resolve_env_scalar(
     var_name: str,
     spec: EnvSpec,
     config_root: Path,
     dotenv_setting: bool | str,
     dotenv_map: Mapping[str, str] | None,
-) -> tuple[bool, _ScalarValidationResult | None]:
+) -> tuple[bool, _ScalarValidationResult | None, tuple[object, ...] | None]:
     """Lookup & validate an env scalar in a separate frame so raw_val stays off caller frames."""
     raw_val: str | None = None
+    res: _ScalarValidationResult | None = None
     try:
-        found, raw_val = lookup_env_raw(var_name, config_root, dotenv_setting, dotenv_map)
+        raw_val = os.environ.get(var_name)
+        if raw_val is not None:
+            res = validate_scalar_text(
+                raw_val,
+                spec.inner,
+                config_root,
+                is_plain_yaml=None,
+                redact_var=var_name,
+            )
+            fp: tuple[object, ...] | None = ("env", _hash_env_raw(raw_val)) if res.ok else None
+            return True, res, fp
+
+        found, raw_val, fp = lookup_dotenv_raw_with_sig(
+            var_name,
+            config_root,
+            dotenv_setting,
+            dotenv_map,
+        )
         if not found:
-            return False, None
+            return False, None, fp
         assert raw_val is not None
         res = validate_scalar_text(
             raw_val,
@@ -410,13 +458,14 @@ def _try_resolve_env_scalar(
             is_plain_yaml=None,
             redact_var=var_name,
         )
-        return True, res
+        return True, res, fp if res.ok else None
     finally:
         dotenv_map = None
         raw_val = None
+        res = None
 
 
-def resolve_env_value(
+def resolve_env_with_fingerprint(
     var_name: str,
     spec: EnvSpec,
     config_root: Path,
@@ -424,12 +473,12 @@ def resolve_env_value(
     *,
     ctx: NodeContext | None = None,
     dotenv_map: Mapping[str, str] | None = None,
-) -> object:
-    """Resolve and validate an !env variable with zero-leak secret guarantees."""
+) -> tuple[object, tuple[object, ...] | None]:
+    """Resolve and validate an !env variable, returning (value, secret-free fingerprint)."""
     base_ctx = ctx if ctx is not None else NodeContext(None, None, None, None, None)
 
     try:
-        found, res = _try_resolve_env_scalar(
+        found, res, fingerprint = _try_resolve_env_scalar(
             var_name,
             spec,
             config_root,
@@ -441,10 +490,11 @@ def resolve_env_value(
     if found:
         assert res is not None
         if res.ok:
-            return res.value
+            return res.value, fingerprint
         code = res.code
         message = res.message
         res = None
+        fingerprint = None
         raise_yamtype_error(base_ctx.diag(code, message, value=f"<${var_name}>"))
 
     if spec.has_default:
@@ -457,14 +507,16 @@ def resolve_env_value(
             redact_var=None,
         )
         if default_res.ok:
-            return default_res.value
+            return default_res.value, fingerprint
+        fingerprint = None
         raise_yamtype_error(
             base_ctx.diag(default_res.code, default_res.message, value=spec.default)
         )
 
     if spec.nullable:
-        return None
+        return None, fingerprint
 
+    fingerprint = None
     raise_yamtype_error(
         base_ctx.diag(
             "E005",
@@ -472,6 +524,30 @@ def resolve_env_value(
             value=f"<${var_name}>",
         )
     )
+
+
+def resolve_env_value(
+    var_name: str,
+    spec: EnvSpec,
+    config_root: Path,
+    dotenv_setting: bool | str,
+    *,
+    ctx: NodeContext | None = None,
+    dotenv_map: Mapping[str, str] | None = None,
+) -> object:
+    """Resolve and validate an !env variable with zero-leak secret guarantees."""
+    try:
+        val, _ = resolve_env_with_fingerprint(
+            var_name,
+            spec,
+            config_root,
+            dotenv_setting,
+            ctx=ctx,
+            dotenv_map=dotenv_map,
+        )
+        return val
+    finally:
+        dotenv_map = None
 
 
 def validate_yaml_node(
