@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import os
 import re
 import stat
@@ -68,6 +69,15 @@ def _raise_e006(message: str, *, file: str | None = None) -> NoReturn:
 def is_existing_non_dir(path: Path) -> bool:
     """Return True if path exists (without following symlinks) and is not a real directory."""
     return os.path.lexists(path) and (path.is_symlink() or not path.is_dir())
+
+
+def check_not_symlink_loop(path: Path) -> None:
+    """Raise OSError(ELOOP) if path traverses a symlink loop (consistent across Python 3.11+)."""
+    try:
+        os.stat(path)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP or getattr(exc, "winerror", None) == 1921:
+            raise
 
 
 class SafeOpenResult(NamedTuple):
@@ -337,8 +347,11 @@ def _validate_dotenv_target(
     if "\x00" in str(candidate):
         _raise_e006("Invalid .env path: contains null byte", file=file_str)
     try:
+        check_not_symlink_loop(candidate)
         resolved_root = config_root.resolve()
         resolved_candidate = candidate.resolve()
+        if resolved_candidate != candidate:
+            check_not_symlink_loop(resolved_candidate)
     except (OSError, RuntimeError, ValueError):
         _raise_e006("Failed to resolve .env path: invalid path or symlink loop", file=file_str)
     if not resolved_candidate.is_relative_to(resolved_root):

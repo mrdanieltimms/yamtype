@@ -325,13 +325,24 @@ def test_critical2_pathspec_symlink_loop_returns_redacted_e002_and_redacted_env_
     _symlink_or_skip(loop_a, "secret_loop_b")
     _symlink_or_skip(loop_b, "secret_loop_a")
 
-    # Static !path and !path(exists) on symlink loop produce E002 (never uncaught RuntimeError)
+    # Static !path and !path(exists) on symlink loops produce E002 on Python 3.11-3.15+
     _write_cfg(
         tmp_path / "config.yaml",
-        "p1: !path secret_loop_a\np2: !path(exists) secret_loop_a\n",
+        (
+            "p1: !path secret_loop_a\n"
+            "p2: !path(exists) secret_loop_a\n"
+            "p3: !path secret_loop_a/sub/child\n"
+        ),
     )
     res_static = check_project(root_env=str(tmp_path), env_name=None)
-    assert [d.code for d in res_static.diagnostics] == ["E002", "E002"]
+    assert [d.code for d in res_static.diagnostics] == ["E002", "E002", "E002"]
+
+    # Symlink loop configured as dotenv path fails eagerly with E006 on Python 3.11-3.15+
+    _write(tmp_path / ".yamtype", 'dotenv = "secret_loop_a"\n')
+    with pytest.raises(YamtypeError) as exc_dotenv_loop:
+        load_dotenv_map(tmp_path, "secret_loop_a")
+    assert exc_dotenv_loop.value.diagnostics[0].code == "E006"
+    (tmp_path / ".yamtype").unlink()
 
     # Lazy !env(path) and !env(path(exists)) on symlink loop return redacted E002 with zero leaks
     unrelated = "OTHER_DOTENV_SECRET_LOOP_CANARY"

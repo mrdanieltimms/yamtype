@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 
 from ruamel.yaml.nodes import MappingNode, Node, ScalarNode, SequenceNode
 
-from ._env import lookup_env_raw
+from ._env import check_not_symlink_loop, lookup_env_raw
 from ._grammar import (
     FLOAT_RE,
     INT_RE,
@@ -334,7 +334,10 @@ def validate_scalar_text(
         try:
             p = Path(raw)
             if not p.is_absolute():
-                p = (config_root / p).resolve()
+                raw_target = config_root / p
+                check_not_symlink_loop(raw_target)
+                p = raw_target.resolve()
+            check_not_symlink_loop(p)
             if spec.exists and not p.exists():
                 if redact_var is not None:
                     return _fail_scalar(redacted_msg)
