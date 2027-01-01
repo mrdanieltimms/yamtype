@@ -23,9 +23,20 @@ We aim to acknowledge reports within 72 hours and coordinate a fix and disclosur
 
 ## Security Guarantees & Design Boundaries
 
-`yamtype` is designed with defense-in-depth for production deployments (Docker, Kubernetes, Airflow, AWS, GCP):
+`yamtype` treats discovered YAML, `.yamtype`, and `pyproject.toml` files as **trusted repository configuration**, not an untrusted-input sandbox. Within that model, it applies defense-in-depth (see [docs/production.md](docs/production.md) for Docker, Airflow, AWS, GCP, and Kubernetes checklists):
 
-* **Read-only YAML composition:** Uses `ruamel.yaml` in `YAML(typ="base", pure=True).compose()` mode—never constructs arbitrary Python objects and rejects YAML aliases (`*`) and merge keys (`<<`).
-* **Strict file containment:** Discovered `!yamtype` YAML files, sibling overlays, `.yamtype`, `pyproject.toml`, and `.env` files must resolve within `config_root` as regular files (supporting internal Kubernetes `..data` symlinks while rejecting escaping symlinks, special files, and oversized inputs).
-* **Opt-in `.env` loading:** `.env` fallback is **disabled by default** (`dotenv = false`) so stray `.env` files are never loaded accidentally in production. Opt in locally via `YAMTYPE_DOTENV=1` or `dotenv = true` / `".env.local"`, and force-disable in production via `YAMTYPE_DOTENV=0` (or `false`).
-* **Zero-leak `!env` handling:** Validation failures redact secret values to `<$VAR_NAME>`, clear `exc.__context__ = None`, and keep secrets out of `repr()`, `pickle`, and stack-frame `f_locals`.
+### Guarantees
+
+* **Read-only YAML composition & resource caps:** Parses YAML via `ruamel.yaml` in `YAML(typ="base", pure=True).compose()` mode—never constructs arbitrary Python objects, rejects aliases (`*`) and merge keys (`<<`), caps config/settings/`.env` reads at `10 MiB`, and caps YAML/tag nesting depth at `64`.
+* **Config file containment:** All files read by `yamtype` (`!yamtype` YAML, sibling overlays, `.yamtype`, `pyproject.toml`, and `.env`) must resolve inside `config_root` as regular files (`O_NOFOLLOW`/`O_NONBLOCK` + `fstat`), supporting Kubernetes `..data` symlinks while rejecting escaping symlinks, FIFOs/devices, and oversized files.
+* **Read-only runtime, zero network I/O:** Importing and reading config performs zero network calls and zero filesystem writes. Only the `yamtype sync` CLI writes files (`__init__.pyi`, atomic write with mode `0o644`, refusing mismatched `VIRTUAL_ENV`).
+* **Opt-in `.env` loading:** Disabled by default (`dotenv = false`), never mutates `os.environ`, and can be force-disabled via `YAMTYPE_DOTENV=0`. Malformed `.env` errors (`E006`) cite line numbers only, never file contents.
+* **Accidental-leak masking for `!env`:** Validation errors (`E002`) redact `!env` values to `<$VAR_NAME>`, clear `exc.__context__ = None` (`from None`), scrub raw secret locals from exception frames (`f_locals`), and mask `.env` maps as `<_RedactedEnvMap(N keys)>`. `repr()`, `yp.to_dict()`, `yamtype tree`, `copy.deepcopy`, and `pickle` (`__reduce__`) never emit resolved `!env` values—pickled nodes carry only `(var_name, spec, config_root, dotenv_setting)` and re-resolve lazily.
+
+### Explicit Boundaries & Non-Goals
+
+* **Resolved values & unpacking:** Accessing `yp.runtime.api_key`, `yp.runtime["api_key"]`, `dict(yp.runtime)`, `**yp.runtime`, or iterating a section resolves `!env` bindings into normal Python values. Pass secrets directly to consumers; use `yp.to_dict()` for secret-safe exports.
+* **`!env` defaults are not secrets:** `default=` values live in YAML and are never masked (shown in `yamtype tree` and `E002`).
+* **Process memory:** Resolved `!env` values are cached in memory on `_EnvCell` until the source changes or `yp.reload()`, and Python `str` objects cannot be zeroed in RAM. `yamtype` does not protect against memory inspection, core dumps, or hostile local code.
+* **Leaf values & IPC:** File containment applies only to files read by `yamtype`—`!path` leaf values are not restricted to `config_root`, and `!url` validates `http`/`https` syntax only (not an SSRF filter). `pickle` support is for trusted IPC (`multiprocessing`); never unpickle untrusted data.
+* **Root pinning:** When `YAMTYPE_ROOT` is unset, discovery walks upward from `cwd` for `.yamtype` or `pyproject.toml`. Always set `YAMTYPE_ROOT` explicitly in production and shared environments.

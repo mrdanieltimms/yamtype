@@ -2137,3 +2137,130 @@ def test_section_repr_shows_section_name(tmp_path: Path, monkeypatch: pytest.Mon
     assert yp.model.key == "secret-canary"  # type: ignore[attr-defined]
     assert repr(yp.model) == "model(lr=0.1, opt=opt(name='adam'), key=<$REPR_KEY>)"  # type: ignore[attr-defined]
     assert repr(_FrozenNode({"a": 1})) == "config(a=1)"
+
+
+def test_section_keys_and_double_star_unpacking_secret_safe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from collections.abc import KeysView
+
+    (tmp_path / "config.yaml").write_text(
+        """!yamtype
+model:
+  n_estimators: !int 200
+  learning_rate: !float 0.05
+  boosting_type: !str gbdt
+priors:
+  alpha: !float 0.1
+  beta: !float 0.9
+tricky:
+  self: !str me
+  items: !int 10
+  values: !int 20
+  get: !str getter
+secrets:
+  api_key: !env(str) UNPACK_SECRET_KEY
+  opt_tok: !env(str)? UNPACK_OPT_TOK
+empty_sec: {}
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("YAMTYPE_ROOT", str(tmp_path))
+    monkeypatch.delenv("YAMTYPE_ENV", raising=False)
+    monkeypatch.delenv("UNPACK_SECRET_KEY", raising=False)
+    monkeypatch.delenv("UNPACK_OPT_TOK", raising=False)
+
+    def capture(**kwargs: object) -> dict[str, object]:
+        return kwargs
+
+    # **yp.section and {**yp.section} work alongside dict() and iteration
+    assert capture(**yp.model) == {  # type: ignore[attr-defined]
+        "n_estimators": 200,
+        "learning_rate": 0.05,
+        "boosting_type": "gbdt",
+    }
+    assert {**yp.priors, "gamma": 0.5} == {"alpha": 0.1, "beta": 0.9, "gamma": 0.5}  # type: ignore[attr-defined]
+    assert dict(yp.priors) == {"alpha": 0.1, "beta": 0.9}  # type: ignore[attr-defined]
+    assert list(yp.priors) == [("alpha", 0.1), ("beta", 0.9)]  # type: ignore[attr-defined]
+    merged: dict[str, float] = {}
+    merged.update(yp.priors)  # type: ignore[attr-defined]
+    assert merged == {"alpha": 0.1, "beta": 0.9}
+    assert capture(**yp.empty_sec) == {}  # type: ignore[attr-defined]
+    assert {**yp.empty_sec} == {}  # type: ignore[attr-defined]
+
+    # keys() returns immutable KeysView[str], dir() stays field-only, and items/values/get/self work
+    ks = yp.model.keys()  # type: ignore[attr-defined]
+    assert isinstance(ks, KeysView)
+    assert list(ks) == ["n_estimators", "learning_rate", "boosting_type"]
+    assert dir(yp.model) == ["boosting_type", "learning_rate", "n_estimators"]  # type: ignore[attr-defined]
+    with pytest.raises(AttributeError):
+        yp.model.keys = lambda: ()  # type: ignore[attr-defined]
+    with pytest.raises(AttributeError):
+        del yp.model.keys  # type: ignore[attr-defined]
+
+    assert capture(**yp.tricky) == {"self": "me", "items": 10, "values": 20, "get": "getter"}  # type: ignore[attr-defined]
+    assert dict(yp.tricky) == {"self": "me", "items": 10, "values": 20, "get": "getter"}  # type: ignore[attr-defined]
+    assert list(yp.tricky.keys()) == ["self", "items", "values", "get"]  # type: ignore[attr-defined]
+
+    # secrets.keys() does NOT resolve _EnvCell or leak secrets; **yp.secrets resolves lazily
+    sec_keys = yp.secrets.keys()  # type: ignore[attr-defined]
+    assert list(sec_keys) == ["api_key", "opt_tok"]
+    with pytest.raises(YamtypeError) as exc_unset:
+        capture(**yp.secrets)  # type: ignore[attr-defined]
+    assert exc_unset.value.diagnostics[0].code == "E005"
+
+    monkeypatch.setenv("UNPACK_SECRET_KEY", "SUPER_SECRET_UNPACK_VAL")
+    assert "SUPER_SECRET_UNPACK_VAL" not in repr(yp.secrets.keys())  # type: ignore[attr-defined]
+    assert capture(**yp.secrets) == {"api_key": "SUPER_SECRET_UNPACK_VAL", "opt_tok": None}  # type: ignore[attr-defined]
+
+    # deepcopy and pickle preserve .keys() and ** unpacking without serializing secrets
+    raw_pickle = pickle.dumps(yp.secrets)  # type: ignore[attr-defined]
+    assert b"SUPER_SECRET_UNPACK_VAL" not in raw_pickle
+    for cloned in (copy.deepcopy(yp.secrets), pickle.loads(raw_pickle)):  # type: ignore[attr-defined]
+        assert list(cloned.keys()) == ["api_key", "opt_tok"]
+        assert {**cloned} == {"api_key": "SUPER_SECRET_UNPACK_VAL", "opt_tok": None}
+
+
+def test_stub_only_section_class_attribute_error_hint_zero_io(tmp_path: Path) -> None:
+    # Unquoted PascalCase stub section class names emit a clear quoting hint with zero config I/O
+    script = """
+import sys
+opened = []
+def hook(event, args):
+    if event == "open" and any(n in str(args[0]) for n in (".yaml", ".yml", ".yamtype")):
+        opened.append(str(args[0]))
+
+sys.addaudithook(hook)
+import yamtype as yp
+
+for name in ("_Model", "_TrainModel", "_API", "_Café"):
+    try:
+        getattr(yp, name)
+        raise AssertionError(f"Expected AttributeError for {name}")
+    except AttributeError as exc:
+        msg = str(exc)
+        assert f'cfg: "yp.{name}"' in msg, msg
+        assert "from __future__ import annotations" in msg, msg
+
+for plain in ("_nonexistent_private", "_FOO_BAR", "_A_B", "_Bad Name", "__wrapped__", "_", "_123"):
+    try:
+        getattr(yp, plain)
+        raise AssertionError(f"Expected AttributeError for {plain}")
+    except AttributeError as exc:
+        msg = str(exc)
+        assert msg == f"module 'yamtype' has no attribute {plain!r}", msg
+
+assert opened == [], f"Unexpected I/O on private attr lookup: {opened}"
+"""
+    env = dict(os.environ)
+    env.pop("YAMTYPE_ROOT", None)
+    env.pop("YAMTYPE_ENV", None)
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr

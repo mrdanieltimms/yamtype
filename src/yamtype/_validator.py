@@ -21,7 +21,9 @@ from ._env import (
 )
 from ._grammar import (
     FLOAT_RE,
+    FLOAT_UNDERSCORE_RE,
     INT_RE,
+    INT_UNDERSCORE_RE,
     BoolSpec,
     DateSpec,
     DateTimeSpec,
@@ -267,6 +269,11 @@ def validate_scalar_text(
             if is_plain_yaml is False:
                 return _fail_scalar(f"Expected unquoted base-10 integer, got quoted {display}")
             if not INT_RE.fullmatch(raw):
+                if redact_var is None and INT_UNDERSCORE_RE.fullmatch(raw):
+                    return _fail_scalar(
+                        f"Expected base-10 integer, got {display} "
+                        "(YAML 1.2 integers do not allow '_' separators)"
+                    )
                 return _fail_scalar(f"Expected base-10 integer, got {display}")
             val_i = int(raw)
             shown = display if redact_var is not None else str(val_i)
@@ -279,6 +286,11 @@ def validate_scalar_text(
             if is_plain_yaml is False:
                 return _fail_scalar(f"Expected unquoted number, got quoted {display}")
             if not FLOAT_RE.fullmatch(raw):
+                if redact_var is None and "_" in raw and FLOAT_UNDERSCORE_RE.fullmatch(raw):
+                    return _fail_scalar(
+                        f"Expected finite number, got {display} "
+                        "(YAML 1.2 numbers do not allow '_' separators)"
+                    )
                 return _fail_scalar(f"Expected finite number, got {display}")
             val_f = float(raw)
             if not math.isfinite(val_f):

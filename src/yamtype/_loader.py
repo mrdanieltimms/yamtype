@@ -208,7 +208,7 @@ def _validate_identifier_name(
         return _e004(f"Invalid {kind} {name!r}: names starting with '_' are reserved")
 
     if name == "keys":
-        return _e004(f"Invalid {kind} 'keys': reserved to preserve dict(section) iteration")
+        return _e004(f"Invalid {kind} 'keys': reserved for section.keys() and **section unpacking")
 
     if is_top_level and name in _RESERVED_TOP_LEVEL_API:
         return _e004(

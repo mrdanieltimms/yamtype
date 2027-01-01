@@ -141,6 +141,53 @@ def test_parse_env_tags_and_percent_decoding() -> None:
         has_default=True,
         default="",
     )
+    # !env(url;default=...) preserves URL percent-encoding verbatim (both arg orders & nullable)
+    assert parse_tag("!env(url;default=https://example.com/a%20b?x=1)") == EnvSpec(
+        inner=UrlSpec(),
+        has_default=True,
+        default="https://example.com/a%20b?x=1",
+    )
+    assert parse_tag("!env(default=https://example.com/a%20b?x=1;url)") == EnvSpec(
+        inner=UrlSpec(),
+        has_default=True,
+        default="https://example.com/a%20b?x=1",
+    )
+    assert parse_tag(
+        "!env(url;default=https://example.com/a%2Fb?next=https%3A%2F%2Fa.com%3Fx%3D1%26y%3D2#sec)?"
+    ) == EnvSpec(
+        inner=UrlSpec(),
+        has_default=True,
+        default="https://example.com/a%2Fb?next=https%3A%2F%2Fa.com%3Fx%3D1%26y%3D2#sec",
+        nullable=True,
+    )
+    assert parse_tag("!env(url;default=https://example.com/100%25/%C3%A9/a%3Bb/c%2Cd)") == EnvSpec(
+        inner=UrlSpec(),
+        has_default=True,
+        default="https://example.com/100%25/%C3%A9/a%3Bb/c%2Cd",
+    )
+    assert parse_tag("!env(url;default=https://example.com/a%2520b)") == EnvSpec(
+        inner=UrlSpec(),
+        has_default=True,
+        default="https://example.com/a%2520b",
+    )
+    assert parse_tag(
+        "!env(url;default=https://en.wikipedia.org/wiki/Python_(programming_language))"
+    ) == EnvSpec(
+        inner=UrlSpec(),
+        has_default=True,
+        default="https://en.wikipedia.org/wiki/Python_(programming_language)",
+    )
+    assert parse_tag("!env(url;default=https://example.com/%FF)") == EnvSpec(
+        inner=UrlSpec(),
+        has_default=True,
+        default="https://example.com/%FF",
+    )
+    # Non-URL !env(str;default=...) still percent-decodes %20 -> space
+    assert parse_tag("!env(str;default=https://example.com/a%20b)") == EnvSpec(
+        inner=StrSpec(min_len=1),
+        has_default=True,
+        default="https://example.com/a b",
+    )
 
 
 @pytest.mark.parametrize(
@@ -235,6 +282,10 @@ def test_parse_env_tags_and_percent_decoding() -> None:
         "!env(str;default=abc%)",
         "!env(str;default=%FF)",
         "!env(str;default=hello!)",
+        "!env(url;default=https://example.com/%ZZ)",
+        "!env(url;default=https://example.com/%2)",
+        "!env(url;default=https://example.com/bad%)",
+        "!env(default=https://example.com/%ZZ;url)",
         "!env(str(max=0))",
         "!env(str(max=0))?",
         "!env(str(max=0);default=)",
@@ -251,6 +302,16 @@ def test_unknown_numeric_bound_parameter_message() -> None:
         parse_tag("!int(foo=notanumber)")
     with pytest.raises(TagParseError, match="Unknown bound parameter 'bar' on '!float'"):
         parse_tag("!float(bar=notanumber)")
+
+
+def test_underscore_numeric_bound_hints() -> None:
+    for hinted in ("!int(1;1_000_000)", "!float(0.0;1_000.5)", "!str(max=1_000)"):
+        with pytest.raises(TagParseError, match="'_' separators"):
+            parse_tag(hinted)
+    for non_hinted in ("!int(1;_100)", "!int(1;100_)", "!int(1;1__000)", "!float(0.0;1_.5)"):
+        with pytest.raises(TagParseError) as exc_info:
+            parse_tag(non_hinted)
+        assert "'_' separators" not in str(exc_info.value)
 
 
 def test_diagnostic_formatting_and_to_dict() -> None:

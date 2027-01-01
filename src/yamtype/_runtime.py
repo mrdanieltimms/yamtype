@@ -6,7 +6,7 @@ import sys
 import threading
 import warnings
 import weakref
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, KeysView, Mapping, Sequence
 from pathlib import Path
 from types import ModuleType
 from typing import TYPE_CHECKING, NamedTuple, NoReturn, TypeVar, cast
@@ -276,7 +276,7 @@ def _make_frozen_dict(raw: dict[object, object]) -> _FrozenDict[object, object]:
 
 
 class _FrozenNode:
-    """Immutable, iterable, picklable section node with dunder-only mapping helpers."""
+    """Immutable, iterable, picklable section node supporting dict(node) and **node unpacking."""
 
     __slots__ = ("_data", "_env_vars", "_path")
 
@@ -289,6 +289,10 @@ class _FrozenNode:
         object.__setattr__(self, "_data", dict(data))
         object.__setattr__(self, "_path", path)
         object.__setattr__(self, "_env_vars", dict(env_vars) if env_vars else {})
+
+    def keys(self) -> KeysView[str]:
+        data: dict[str, object] = object.__getattribute__(self, "_data")
+        return data.keys()
 
     def __getattr__(self, name: str) -> object:
         data: dict[str, object] = object.__getattribute__(self, "_data")
@@ -617,10 +621,28 @@ def _get_root_node() -> _FrozenNode:
     return entry.node if entry is not None else _load_and_cache(cache_key)
 
 
+def private_module_attr_error(name: str) -> AttributeError:
+    """Return an AttributeError for private module lookups, hinting on stub-only section types."""
+    if (
+        name.startswith("_")
+        and len(name) >= 2
+        and "_" not in name[1:]
+        and name[1].isupper()
+        and name.isidentifier()
+    ):
+        return AttributeError(
+            f"module 'yamtype' has no attribute {name!r} at runtime; "
+            "section classes exist only in .pyi stubs for static type checking — "
+            f'quote the annotation (e.g. `cfg: "yp.{name}"`) or add '
+            "`from __future__ import annotations`"
+        )
+    return AttributeError(f"module 'yamtype' has no attribute {name!r}")
+
+
 def get_top_level(name: str) -> object:
     """Resolve a top-level attribute from discovered !yamtype files via PEP 562 __getattr__."""
     if name.startswith("_"):
-        raise AttributeError(f"module 'yamtype' has no attribute {name!r}")
+        raise private_module_attr_error(name)
     root = _get_root_node()
     data: dict[str, object] = object.__getattribute__(root, "_data")
     if name in data:

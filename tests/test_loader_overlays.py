@@ -1522,3 +1522,75 @@ def test_unlisted_overlay_blocks_loading_and_check_with_environments(
 
     # Base-only load_config_ir (used by yamtype sync / no active overlay) does not scan overlays
     assert load_config_ir(root_env=str(proj), env_name=None).active_overlays == ()
+
+
+def test_e006_and_e003_tag_syntax_hints_without_false_positives(tmp_path: Path) -> None:
+    hinted_e006_cases = [
+        ("!yamtype\nmodel:\n  lr: !float(0.0, 1.0) 0.5\n", "';' instead of ','"),
+        ("!yamtype\nmodel:\n  name: !enum(a, b) a\n", "';' instead of ','"),
+        ("!yamtype\nlimits: !dict(str, int)\n  cpu: 4\n", "';' instead of ','"),
+        ("!yamtype\nmodel:\n  note: !str ? null\n", "write '?' directly after the tag"),
+        ("!yamtype\r\nmodel:\r\n  lr: !float(0.0;1.0) ? null\r\n", "write '?' directly"),
+        ("!yamtype\nflow: {a: !str ? null}\n", "write '?' directly after the tag"),
+        ('!yamtype\nflow: {"a":!str ? null}\n', "write '?' directly after the tag"),
+        ("!yamtype\nxs: [!str ? null]\n", "write '?' directly after the tag"),
+        (
+            "!yamtype\nu: !env(url;default=https://example.com/a?x=1) ? null\n",
+            "write '?' directly after the tag",
+        ),
+        ("!yamtype\nu: !env(str;default=it's) ? null\n", "write '?' directly after the tag"),
+        ('!yamtype\ns: !str "a\u2028b"\nnote: !str ? null\n', "write '?' directly after the tag"),
+        ('!yamtype\ns: !str "a\x85b"\nnote: !str ? null\n', "write '?' directly after the tag"),
+        ("!yamtype\nxs: !list(str)[a, b]\n", "space between a !tag and flow collections"),
+        ("!yamtype\na: !env(str;default=a]b) VAR\n", "cannot contain '[', ']', '{', or '}'"),
+        ("!yamtype\na: !env(str;default=a}b) VAR\n", "cannot contain '[', ']', '{', or '}'"),
+        ("!yamtype\na: !env(str;default=hello!) MY_VAR\n", "encode '!' as '%21'"),
+        ("!yamtype\nlimits: !dict(str; int)\n  cpu: 4\n", "cannot contain spaces"),
+        ("!yamtype\nlimits: !dict(str; int)?\n  cpu: 4\n", "cannot contain spaces"),
+        ("!yamtype\nlimits: !dict(enum(a;b); int)\n  a: 1\n", "cannot contain spaces"),
+        ("!yamtype\nlimits: !dict(str; list(int; min=1))\n  a: [1]\n", "cannot contain spaces"),
+        ('!yamtype\n"limits": !dict(str; int)\n  cpu: 4\n', "cannot contain spaces"),
+        ("!yamtype\nitems:\n  - limits: !dict(str; int)\n      cpu: 4\n", "cannot contain spaces"),
+        ("!yamtype\nlimits: !dict(str; int)\n  # comment\n  cpu: 4\n", "cannot contain spaces"),
+    ]
+    for yaml_text, expected_hint in hinted_e006_cases:
+        (tmp_path / "config.yaml").write_bytes(yaml_text.encode("utf-8"))
+        res = check_project(root_env=str(tmp_path), env_name=None)
+        assert [d.code for d in res.diagnostics] == ["E006"], f"Failed on {yaml_text!r}"
+        assert "(hint:" in res.diagnostics[0].message, res.diagnostics[0].message
+        assert expected_hint in res.diagnostics[0].message, res.diagnostics[0].message
+
+    # Space or flow-comma inside inline parens emits E003 with ';' and spaces hint
+    _write(tmp_path / "config.yaml", "!yamtype\nlr: !float(0.0; 1.0) 0.5\n")
+    res_e003 = check_project(root_env=str(tmp_path), env_name=None)
+    assert [d.code for d in res_e003.diagnostics] == ["E003"]
+    assert "cannot contain spaces" in res_e003.diagnostics[0].message
+
+    _write(tmp_path / "config.yaml", "!yamtype\nm: {lr: !float(0.0,1.0) 0.5}\n")
+    res_flow_comma = check_project(root_env=str(tmp_path), env_name=None)
+    assert res_flow_comma.diagnostics[0].code == "E003"
+    assert "';' instead of ','" in res_flow_comma.diagnostics[0].message
+
+    # Unrelated YAML syntax errors must NOT emit misleading tag hints
+    unrelated_e006_cases = [
+        "!yamtype\na: [unclosed\n",
+        "!yamtype\na: !list(int) [1, 2\n",
+        "!yamtype\na: ? b\n",
+        '!yamtype\na: !str "ok"\nb: ? c\n',
+        '!yamtype\nnote: "hello !str" ? null\n',
+        "!yamtype\nnote: 'hello !str' ? null\n",
+        "!yamtype\nnote: !str? ? null\n",
+        '!yamtype\na: "hello!"\n  bad: 1\n',
+        '!yamtype\nnote: !str "use !dict(str; int)"\n  bad: 1\n',
+        '!yamtype\nnote: !str "ok"  # !dict(str; int)\n  bad: 1\n',
+        "!yamtype\ndoc: |\n  foo: !dict(str; int)\nbad: : 1\n",
+        "!yamtype\nitems:\n  - |\n    foo: !dict(str; int)\nbad: : 1\n",
+        "!yamtype\n# comment with !tag\na: [unclosed\n",
+    ]
+    for yaml_text in unrelated_e006_cases:
+        _write(tmp_path / "config.yaml", yaml_text)
+        res = check_project(root_env=str(tmp_path), env_name=None)
+        assert [d.code for d in res.diagnostics] == ["E006"], f"Failed on {yaml_text!r}"
+        assert "(hint:" not in res.diagnostics[0].message, (
+            f"Unexpected hint on {yaml_text!r}: {res.diagnostics[0].message}"
+        )

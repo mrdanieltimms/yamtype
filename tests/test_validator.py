@@ -849,3 +849,101 @@ min_valid: !datetime 2026-12-30T00:00:00-23:59
         _write_cfg(tmp_path, bad + "\n")
         res = check_project(root_env=str(tmp_path), env_name=None)
         assert [d.code for d in res.diagnostics] == ["E002"], f"Expected E002 for {bad!r}"
+
+
+def test_env_url_default_preserves_percent_encoding_end_to_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import yamtype as yp
+    from yamtype._tree import build_tree_payload
+
+    redirect_expected = "https://example.com/items/a%2Fb?next=https%3A%2F%2Fx.com%3Fa%3D1%26b%3D2#f"
+    _write_cfg(
+        tmp_path,
+        f"""
+api_url: !env(url;default=https://example.com/a%20b?x=1) MY_API_URL
+redirect_url: !env(default={redirect_expected};url) MY_REDIRECT_URL
+pct_url: !env(url;default=https://example.com/100%25/a%3Bb)? MY_PCT_URL
+str_url: !env(str;default=https://example.com/a%20b) MY_STR_URL
+""",
+    )
+    monkeypatch.setenv("YAMTYPE_ROOT", str(tmp_path))
+    monkeypatch.delenv("YAMTYPE_ENV", raising=False)
+    for var in ("MY_API_URL", "MY_REDIRECT_URL", "MY_PCT_URL", "MY_STR_URL"):
+        monkeypatch.delenv(var, raising=False)
+
+    yp.reload()
+    assert yp.api_url == "https://example.com/a%20b?x=1"  # type: ignore[attr-defined]
+    assert yp.redirect_url == redirect_expected  # type: ignore[attr-defined]
+    assert yp.pct_url == "https://example.com/100%25/a%3Bb"  # type: ignore[attr-defined]
+    assert yp.str_url == "https://example.com/a b"  # type: ignore[attr-defined]
+
+    # Env override takes precedence over URL default verbatim
+    monkeypatch.setenv("MY_API_URL", "https://prod.example.com/c%20d?y=2")
+    assert yp.api_url == "https://prod.example.com/c%20d?y=2"  # type: ignore[attr-defined]
+
+    # yamtype tree JSON preserves raw percent-encoded env_default
+    loaded = load_config_ir(root_env=str(tmp_path), env_name=None)
+    payload = build_tree_payload(loaded)
+    by_key = {e["key"]: e for e in payload["entries"]}  # type: ignore[index]
+    assert by_key["api_url"]["env_default"] == "https://example.com/a%20b?x=1"
+
+    # Malformed % escapes in URL default still fail E003; invalid scheme/empty fail E002
+    for bad_e003 in (
+        "u: !env(url;default=https://example.com/%ZZ) MY_URL\n",
+        "u: !env(url;default=https://example.com/%2) MY_URL\n",
+        "u: !env(url;default=https://example.com/bad%) MY_URL\n",
+    ):
+        _write_cfg(tmp_path, bad_e003)
+        res = check_project(root_env=str(tmp_path), env_name=None)
+        assert [d.code for d in res.diagnostics] == ["E003"], bad_e003
+
+    for bad_e002 in (
+        "u: !env(url;default=ftp://example.com/a%20b) MY_URL\n",
+        "u: !env(url;default=) MY_URL\n",
+    ):
+        _write_cfg(tmp_path, bad_e002)
+        res = check_project(root_env=str(tmp_path), env_name=None)
+        assert [d.code for d in res.diagnostics] == ["E002"], bad_e002
+
+
+def test_numeric_underscore_hint_and_secret_side_channel_safety(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write_cfg(
+        tmp_path,
+        """
+n_under: !int 1_000_000
+f_under: !float 1_000.5
+f_exp_under: !float 1_000e-3
+f_exp2_under: !float 1e1_0
+n_word: !int not_an_int
+f_word: !float not_a_float
+n_lead: !int _100
+n_trail: !int 100_
+n_double: !int 1__000
+f_bad_dot: !float 1_.5
+f_bad_lead: !float ._5
+""",
+    )
+    res = check_project(root_env=str(tmp_path), env_name=None)
+    assert len(res.diagnostics) == 11
+    assert all(d.code == "E002" for d in res.diagnostics)
+    by_key = {d.key: d.message for d in res.diagnostics}
+    for k in ("n_under", "f_under", "f_exp_under", "f_exp2_under"):
+        assert "'_' separators" in by_key[k], f"{k}: {by_key[k]}"
+    for k in ("n_word", "f_word", "n_lead", "n_trail", "n_double", "f_bad_dot", "f_bad_lead"):
+        assert "'_' separators" not in by_key[k], f"{k}: {by_key[k]}"
+
+    # Redacted !env numeric errors must NEVER branch on whether the secret contains '_'
+    _write_cfg(
+        tmp_path,
+        "sec_i: !env(int) SEC_INT_UNDERSCORE\nsec_f: !env(float) SEC_FLT_UNDERSCORE\n",
+    )
+    monkeypatch.setenv("SEC_INT_UNDERSCORE", "1_000_000")
+    monkeypatch.setenv("SEC_FLT_UNDERSCORE", "1_000.5")
+    res_sec = check_project(root_env=str(tmp_path), env_name=None, strict_env=True)
+    assert [d.code for d in res_sec.diagnostics] == ["E002", "E002"]
+    for diag in res_sec.diagnostics:
+        assert "'_' separators" not in diag.message
+        assert "1_000" not in diag.message

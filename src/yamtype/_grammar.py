@@ -11,6 +11,12 @@ _NumT = TypeVar("_NumT", int, float)
 _HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
 INT_RE = re.compile(r"^[+-]?[0-9]+$")
 FLOAT_RE = re.compile(r"^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$")
+_DIGITS_UNDERSCORE = r"[0-9]+(?:_[0-9]+)*"
+INT_UNDERSCORE_RE = re.compile(r"^[+-]?[0-9]+(?:_[0-9]+)+$")
+FLOAT_UNDERSCORE_RE = re.compile(
+    rf"^[+-]?(?:{_DIGITS_UNDERSCORE}(?:\.(?:{_DIGITS_UNDERSCORE})?)?|\.{_DIGITS_UNDERSCORE})"
+    rf"(?:[eE][+-]?{_DIGITS_UNDERSCORE})?$"
+)
 _FORBIDDEN_TAG_CHARS = frozenset(" \t\r\n,[]{}!")
 _ENUM_FORBIDDEN_CHARS = frozenset(" \t\r\n,[]{}();=!")
 _TAG_NAME_RE = re.compile(r"[a-z]+")
@@ -261,7 +267,9 @@ def _extract_args(text: str, open_pos: int, *, base_depth: int = 0) -> tuple[tup
             start = i + 1
         i += 1
 
-    raise TagParseError(f"Unclosed '(' in {text!r}")
+    raise TagParseError(
+        f"Unclosed '(' in {text!r} (yamtype tags use ';' instead of ',' and cannot contain spaces)"
+    )
 
 
 def _build_spec(
@@ -332,6 +340,11 @@ def _forbid_args(name: str, args: tuple[str, ...] | None) -> None:
 
 def _parse_non_neg_int(raw: str, param_name: str, tag_name: str) -> int:
     if not INT_RE.fullmatch(raw):
+        if INT_UNDERSCORE_RE.fullmatch(raw):
+            raise TagParseError(
+                f"Parameter '{param_name}' on '!{tag_name}' must be an integer: {raw!r} "
+                "(YAML 1.2 integers do not allow '_' separators)"
+            )
         raise TagParseError(
             f"Parameter '{param_name}' on '!{tag_name}' must be an integer: {raw!r}"
         )
@@ -374,6 +387,10 @@ def _parse_min_max(tag_name: str, args: tuple[str, ...] | None) -> tuple[int | N
 
 def _parse_int_literal(raw: str) -> int:
     if not INT_RE.fullmatch(raw):
+        if INT_UNDERSCORE_RE.fullmatch(raw):
+            raise TagParseError(
+                f"Invalid integer bound {raw!r} (YAML 1.2 integers do not allow '_' separators)"
+            )
         raise TagParseError(f"Invalid integer bound {raw!r}")
     try:
         return int(raw)
@@ -383,6 +400,10 @@ def _parse_int_literal(raw: str) -> int:
 
 def _parse_float_literal(raw: str) -> float:
     if not FLOAT_RE.fullmatch(raw):
+        if "_" in raw and FLOAT_UNDERSCORE_RE.fullmatch(raw):
+            raise TagParseError(
+                f"Invalid float bound {raw!r} (YAML 1.2 numbers do not allow '_' separators)"
+            )
         raise TagParseError(f"Invalid float bound {raw!r}")
     val = float(raw)
     if not math.isfinite(val):
@@ -550,7 +571,7 @@ def _parse_dict(args: tuple[str, ...] | None, *, nullable: bool, depth: int) -> 
     )
 
 
-def _decode_percent_default(raw: str) -> str:
+def _validate_percent_escapes(raw: str) -> None:
     i = 0
     n = len(raw)
     while i < n:
@@ -560,6 +581,10 @@ def _decode_percent_default(raw: str) -> str:
             i += 3
         else:
             i += 1
+
+
+def _decode_percent_default(raw: str) -> str:
+    _validate_percent_escapes(raw)
     try:
         return unquote(raw, errors="strict")
     except UnicodeDecodeError as exc:
@@ -577,14 +602,14 @@ def _parse_env(args: tuple[str, ...] | None, *, nullable: bool, depth: int) -> E
 
     inner: ScalarSpec | None = None
     has_default = False
-    default_val: str | None = None
+    raw_default: str | None = None
 
     for arg in args:
         if arg.startswith("default="):
             if has_default:
                 raise TagParseError("Duplicate 'default=' parameter on '!env'")
             has_default = True
-            default_val = _decode_percent_default(arg[len("default=") :])
+            raw_default = arg[len("default=") :]
         elif "=" in arg and "(" not in arg:
             k = arg.split("=", 1)[0]
             raise TagParseError(f"Unknown parameter {k!r} on '!env'")
@@ -605,6 +630,15 @@ def _parse_env(args: tuple[str, ...] | None, *, nullable: bool, depth: int) -> E
                 "pass 'min=0' explicitly to allow empty strings"
             )
         inner = inner._replace(min_len=1)
+
+    default_val: str | None = None
+    if has_default:
+        assert raw_default is not None
+        if isinstance(inner, UrlSpec):
+            _validate_percent_escapes(raw_default)
+            default_val = raw_default
+        else:
+            default_val = _decode_percent_default(raw_default)
 
     return EnvSpec(
         inner=inner,

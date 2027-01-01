@@ -37,7 +37,11 @@ from builtins import (
     str as _str,
     tuple as _tuple,
 )
-from collections.abc import Iterator as _iterator, Mapping as _mapping
+from collections.abc import (
+    Iterator as _iterator,
+    KeysView as _keys_view,
+    Mapping as _mapping,
+)
 from pathlib import Path as _path
 from typing import Final as _final, Literal as _literal, overload as _overload
 """
@@ -53,6 +57,7 @@ _RESERVED_STUB_NAMES: frozenset[str] = frozenset(
         "_str",
         "_tuple",
         "_iterator",
+        "_keys_view",
         "_mapping",
         "_path",
         "_final",
@@ -253,6 +258,7 @@ def _emit_section_class(
     unique_field_types = list(dict.fromkeys(raw_types))
     union_type = _merge_union(raw_types)
 
+    lines.append("    def keys(self) -> _keys_view[_str]: ...")
     lines.append(f"    def __iter__(self) -> _iterator[_tuple[_str, {union_type}]]: ...")
     lines.append("    def __len__(self) -> _int: ...")
     lines.append("    def __contains__(self, key: _object) -> _bool: ...")

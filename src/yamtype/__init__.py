@@ -3,6 +3,7 @@ import typing as _typing
 from ._runtime import check as _check
 from ._runtime import get_module_dir as _get_module_dir
 from ._runtime import get_top_level as _get_top_level
+from ._runtime import private_module_attr_error as _private_module_attr_error
 from ._runtime import reload as _reload
 from ._runtime import to_dict as _to_dict
 
@@ -28,7 +29,7 @@ if not _typing.TYPE_CHECKING:
 
     def __getattr__(name: str) -> object:
         if name.startswith("_"):
-            raise AttributeError(f"module 'yamtype' has no attribute {name!r}")
+            raise _private_module_attr_error(name)
         return _get_top_level(name)
 
     def __dir__() -> list[str]:

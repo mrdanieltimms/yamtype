@@ -941,7 +941,16 @@ def test_reload_and_to_dict_strict_type_checking(tmp_path: Path) -> None:
     work.mkdir()
 
     (proj / "config.yaml").write_text(
-        "!yamtype\nmodel:\n  lr: !float 0.01\ndict:\n  k: !str v\n",
+        "!yamtype\n"
+        "model:\n"
+        "  lr: !float 0.01\n"
+        "lgbm:\n"
+        "  boosting_type: !str gbdt\n"
+        "  n_estimators: !int 200\n"
+        "  learning_rate: !float 0.05\n"
+        "empty_sec: {}\n"
+        "dict:\n"
+        "  k: !str v\n",
         encoding="utf-8",
     )
     assert sync_stubs(out=pkg_dir / "__init__.pyi", root_env=str(proj)).up_to_date
@@ -949,6 +958,7 @@ def test_reload_and_to_dict_strict_type_checking(tmp_path: Path) -> None:
     (work / "api_usage.py").write_text(
         """
 import json
+from collections.abc import KeysView
 import yamtype as yp
 
 yp.reload()
@@ -956,6 +966,30 @@ full: dict[str, object] = yp.to_dict()
 sec: dict[str, object] = yp.to_dict(yp.model)
 d_val: str = yp.dict.k
 payload: str = json.dumps(full)
+
+def take_floats(**kwargs: float) -> float:
+    return sum(kwargs.values())
+
+def take_objs(**kwargs: object) -> int:
+    return len(kwargs)
+
+def take_mixed(**kwargs: str | int | float) -> int:
+    return len(kwargs)
+
+ks: KeysView[str] = yp.model.keys()
+lgbm_ks: KeysView[str] = yp.lgbm.keys()
+total: float = take_floats(**yp.model)
+count: int = take_objs(**yp.model)
+count_lgbm: int = take_objs(**yp.lgbm)
+count_mixed: int = take_mixed(**yp.lgbm)
+count_empty: int = take_objs(**yp.empty_sec)
+unpacked: dict[str, float] = {**yp.model}
+unpacked_lgbm: dict[str, str | int | float] = {**yp.lgbm}
+unpacked_empty: dict[str, object] = {**yp.empty_sec}
+as_dict: dict[str, float] = dict(yp.model)
+as_lgbm_dict: dict[str, str | int | float] = dict(yp.lgbm)
+updated: dict[str, float] = {}
+updated.update(yp.model)
 """,
         encoding="utf-8",
     )
@@ -963,3 +997,23 @@ payload: str = json.dumps(full)
         work, venv_dir, vpy, "api_usage.py", strict=True
     ).items():
         assert rc == 0, f"{checker} failed on api_usage.py:\n{out}"
+
+    # Wrong value type in {**yp.model} must fail in all 3 strict checkers
+    (work / "bad_dict_unpack.py").write_text(
+        "import yamtype as yp\nbad: dict[str, str] = {**yp.model}\n",
+        encoding="utf-8",
+    )
+    for checker, (rc, out) in _run_checkers(
+        work, venv_dir, vpy, "bad_dict_unpack.py", strict=True
+    ).items():
+        assert rc != 0, f"{checker} should fail on bad_dict_unpack.py:\n{out}"
+
+    # Wrong value type in f(**yp.model) must fail in pyright and ty
+    (work / "bad_kw_unpack.py").write_text(
+        "import yamtype as yp\ndef take_strs(**kwargs: str) -> None: ...\ntake_strs(**yp.model)\n",
+        encoding="utf-8",
+    )
+    kw_results = _run_checkers(work, venv_dir, vpy, "bad_kw_unpack.py", strict=True)
+    for checker in ("pyright-strict", "ty"):
+        rc, out = kw_results[checker]
+        assert rc != 0, f"{checker} should fail on bad_kw_unpack.py:\n{out}"

@@ -131,7 +131,9 @@ def _print_diagnostics(
             _safe_print(diag.format_human(), file=sys.stderr)
         for warn in warnings:
             _safe_print(warn.format_human(), file=sys.stderr)
-        if missing_dotenv is not None:
+        if missing_dotenv is not None and (
+            not diagnostics or any(d.code == "E005" for d in diagnostics)
+        ):
             _safe_print(
                 f"Note: configured dotenv file {missing_dotenv!r} not found "
                 "(ignored; set YAMTYPE_DOTENV=0 to silence)",

@@ -1140,7 +1140,7 @@ def test_cli_check_missing_dotenv_note_and_zero_runtime_warnings(
     assert payload["warnings"] == []
     assert payload["missing_dotenv"] == ".env.lcoal"
 
-    # 2. `yamtype check --strict-env` failure also surfaces the Note on stderr and in JSON
+    # 2. `yamtype check --strict-env` failure with E005 surfaces the Note on stderr and in JSON
     res_strict = _run_cli(["check", "--strict-env"], cwd=proj, env=env)
     assert res_strict.returncode == 1
     assert "[E005]" in res_strict.stderr
@@ -1152,6 +1152,45 @@ def test_cli_check_missing_dotenv_note_and_zero_runtime_warnings(
     assert strict_payload["ok"] is False
     assert [d["code"] for d in strict_payload["diagnostics"]] == ["E005"]
     assert strict_payload["missing_dotenv"] == ".env.lcoal"
+
+    # 2b. Unrelated YAML errors (E001, E014) suppress human missing-dotenv Note noise on stderr,
+    #     while --json still reports missing_dotenv accurately and E001+E005 still prints the Note
+    (proj / "config.yaml").write_text(
+        "!yamtype\nbad_untagged: 123\nsecrets:\n  api_key: !env(str) NOTE_API_KEY\n",
+        encoding="utf-8",
+    )
+    res_e001 = _run_cli(["check"], cwd=proj, env=env)
+    assert res_e001.returncode == 1
+    assert "[E001]" in res_e001.stderr
+    assert "Note: configured dotenv file" not in res_e001.stderr
+    e001_payload = json.loads(_run_cli(["check", "--json"], cwd=proj, env=env).stdout)
+    assert [d["code"] for d in e001_payload["diagnostics"]] == ["E001"]
+    assert e001_payload["missing_dotenv"] == ".env.lcoal"
+
+    res_e001_and_e005 = _run_cli(["check", "--strict-env"], cwd=proj, env=env)
+    assert res_e001_and_e005.returncode == 1
+    assert "[E001]" in res_e001_and_e005.stderr
+    assert "[E005]" in res_e001_and_e005.stderr
+    assert "Note: configured dotenv file '.env.lcoal' not found" in res_e001_and_e005.stderr
+
+    (proj / "config.yaml").write_text(
+        "!yamtype\nsecrets:\n  api_key: !env(str) NOTE_API_KEY\n",
+        encoding="utf-8",
+    )
+    (proj / "pyproject.toml").write_text(
+        '[tool.yamtype]\ndotenv = ".env.lcoal"\nenvironments = ["prod"]\n',
+        encoding="utf-8",
+    )
+    (proj / "config.prdo.yaml").write_text("secrets:\n  api_key: x\n", encoding="utf-8")
+    res_e014 = _run_cli(["check"], cwd=proj, env=env)
+    assert res_e014.returncode == 1
+    assert "[E014]" in res_e014.stderr
+    assert "Note: configured dotenv file" not in res_e014.stderr
+    (proj / "config.prdo.yaml").unlink()
+    (proj / "pyproject.toml").write_text(
+        '[tool.yamtype]\ndotenv = ".env.lcoal"\n',
+        encoding="utf-8",
+    )
 
     # 3. YAMTYPE_DOTENV=0 silences the Note completely (and keeps missing_dotenv: null on failures)
     env_off = dict(env, YAMTYPE_DOTENV="0")
