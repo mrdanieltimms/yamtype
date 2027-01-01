@@ -1,4 +1,6 @@
-# yamtype
+<p align="center">
+  <img src="https://raw.githubusercontent.com/mrdanieltimms/yamtype/main/assets/banner.png" alt="yamtype — typed YAML for Python" width="100%">
+</p>
 
 [![CI](https://github.com/mrdanieltimms/yamtype/actions/workflows/ci.yml/badge.svg)](https://github.com/mrdanieltimms/yamtype/actions/workflows/ci.yml)
 [![codecov](https://codecov.io/gh/mrdanieltimms/yamtype/graph/badge.svg)](https://codecov.io/gh/mrdanieltimms/yamtype)
@@ -6,7 +8,6 @@
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
 [![Typed: PEP 561](https://img.shields.io/badge/typed-pyright%20%7C%20mypy%20%7C%20ty-blue.svg)](https://typing.python.org/en/latest/spec/distributing.html)
 [![Ruff](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)](https://github.com/astral-sh/ruff)
-[![Downloads](https://img.shields.io/pypi/dm/yamtype.svg)](https://pypi.org/project/yamtype/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
 [**Quickstart**](#quickstart) | [**Install guide**](#1-install) | [**Documentation**](#supported-tags) | [**Security**](#security--production-deployment) | [**Contributing**](CONTRIBUTING.md)
