@@ -1,0 +1,97 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "yamtype"
+version = "0.1.0"
+description = "Typed YAML configuration with zero-config IDE autocomplete and static type checking."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+authors = [
+    { name = "Daniel Timms" },
+]
+keywords = ["yaml", "config", "configuration", "typing", "pyi", "stubs", "validation"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+    "Typing :: Typed",
+]
+dependencies = [
+    "ruamel.yaml>=0.18",
+]
+
+[project.scripts]
+yamtype = "yamtype._cli:main"
+
+[project.urls]
+Homepage = "https://github.com/mrdanieltimms/yamtype"
+Repository = "https://github.com/mrdanieltimms/yamtype"
+Issues = "https://github.com/mrdanieltimms/yamtype/issues"
+
+[dependency-groups]
+dev = [
+    "hatchling>=1.25",
+    "mypy>=1.11",
+    "pyright>=1.1.380",
+    "pytest>=8.0",
+    "ruff>=0.8",
+    "ty>=0.0.1a1",
+]
+
+[tool.hatch.build]
+exclude = [
+    "/.env*",
+    "**/.env*",
+    "src/yamtype/__init__.pyi",
+]
+
+[tool.hatch.build.targets.sdist]
+exclude = [
+    "/.env*",
+    "**/.env*",
+    "src/yamtype/__init__.pyi",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/yamtype"]
+exclude = [
+    "src/yamtype/__init__.pyi",
+    "__init__.pyi",
+    "/.env*",
+    "**/.env*",
+]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = [
+    "E",
+    "F",
+    "W",
+    "I",
+    "UP",
+    "B",
+    "SIM",
+    "RUF",
+]
+
+[tool.pyright]
+pythonVersion = "3.11"
+typeCheckingMode = "strict"
+include = ["src/yamtype"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

@@ -1,0 +1,719 @@
+from __future__ import annotations
+
+import ast
+import itertools
+import os
+import shutil
+import subprocess
+import sys
+import venv
+import zipfile
+from pathlib import Path
+
+import pytest
+
+from yamtype._loader import load_config_ir
+from yamtype._stubs import (
+    VenvMismatchError,
+    _escape_docstring,
+    check_venv_match,
+    generate_stub,
+    sync_stubs,
+)
+
+_SRC_PKG = Path(__file__).resolve().parent.parent / "src" / "yamtype"
+_VENV_BIN = Path(sys.executable).parent
+
+
+def _tool(name: str) -> str:
+    found = shutil.which(name, path=str(_VENV_BIN)) or shutil.which(name)
+    assert found is not None, f"Required tool {name!r} not found"
+    return found
+
+
+def _create_isolated_venv(base_dir: Path) -> tuple[Path, Path, Path]:
+    """Create a real PEP 561 venv with yamtype copied into its site-packages."""
+    venv_dir = base_dir / "venv"
+    venv.create(venv_dir, symlinks=(os.name != "nt"), with_pip=False)
+    py_ver = f"python{sys.version_info.major}.{sys.version_info.minor}"
+    site_packages = venv_dir / "lib" / py_ver / "site-packages"
+    if not site_packages.is_dir():
+        site_packages = venv_dir / "Lib" / "site-packages"
+    pkg_dir = site_packages / "yamtype"
+    pkg_dir.mkdir(parents=True, exist_ok=True)
+    for item in _SRC_PKG.iterdir():
+        if item.is_file() and item.name != "__init__.pyi":
+            shutil.copy2(item, pkg_dir / item.name)
+    vpy = venv_dir / "bin" / "python"
+    if not vpy.is_file():
+        vpy = venv_dir / "Scripts" / "python.exe"
+    return venv_dir, vpy, pkg_dir
+
+
+def _run_checkers(
+    work_dir: Path,
+    venv_dir: Path,
+    vpy: Path,
+    target_file: str,
+    *,
+    strict: bool = False,
+) -> dict[str, tuple[int, str]]:
+    env = dict(os.environ)
+    env["VIRTUAL_ENV"] = str(venv_dir)
+    env.pop("PYTHONPATH", None)
+    env.pop("MYPYPATH", None)
+    if strict:
+        (work_dir / "pyrightconfig.json").write_text(
+            '{"typeCheckingMode": "strict"}\n', encoding="utf-8"
+        )
+    mypy_cmd = [
+        _tool("mypy"),
+        *(["--strict"] if strict else []),
+        "--python-executable",
+        str(vpy),
+        "--no-incremental",
+        f"--cache-dir={os.devnull}",
+        target_file,
+    ]
+    commands = {
+        "pyright-strict" if strict else "pyright": [
+            _tool("pyright"),
+            "--pythonpath",
+            str(vpy),
+            target_file,
+        ],
+        "mypy-strict" if strict else "mypy": mypy_cmd,
+        "ty": [_tool("ty"), "check", "--python", str(vpy), target_file],
+    }
+    results: dict[str, tuple[int, str]] = {}
+    for name, cmd in commands.items():
+        proc = subprocess.run(
+            cmd,
+            cwd=work_dir,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        results[name] = (proc.returncode, (proc.stdout + "\n" + proc.stderr).strip())
+    return results
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        r"C:\users\name",
+        r"trailing backslash\\",
+        'contains """ triple quotes',
+        'ends with single "',
+        'ends with two ""',
+        'ends with three """',
+        'ends with four """"',
+        'backslash then quote \\"',
+        "line1\nline2\nC:\\tmp\\path",
+    ],
+)
+def test_docstring_escaping_roundtrips_via_ast(raw: str) -> None:
+    lit = _escape_docstring(raw)
+    parsed = ast.literal_eval(lit)
+    assert parsed == raw
+
+
+def test_docstring_escaping_exhaustive_combinations() -> None:
+    for length in range(1, 6):
+        for combo in itertools.product(['"', "\\", "a", "\n"], repeat=length):
+            raw = "".join(combo)
+            lit = _escape_docstring(raw)
+            assert ast.literal_eval(lit) == raw
+
+
+def test_in_process_venv_match_and_sync_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Unset VIRTUAL_ENV is permitted
+    monkeypatch.delenv("VIRTUAL_ENV", raising=False)
+    check_venv_match()
+
+    # Matching VIRTUAL_ENV (exact path and, where supported, via symlink) is permitted
+    monkeypatch.setenv("VIRTUAL_ENV", sys.prefix)
+    check_venv_match()
+    link_venv = tmp_path / "venv_link"
+    try:
+        link_venv.symlink_to(Path(sys.prefix), target_is_directory=True)
+    except OSError:
+        if os.name != "nt":
+            raise
+    else:
+        monkeypatch.setenv("VIRTUAL_ENV", str(link_venv))
+        check_venv_match()
+
+    # Mismatched VIRTUAL_ENV raises VenvMismatchError
+    other = tmp_path / "other_venv"
+    other.mkdir()
+    monkeypatch.setenv("VIRTUAL_ENV", str(other))
+    with pytest.raises(VenvMismatchError):
+        check_venv_match()
+
+    # Top-level !env leaf, nullable union deduplication, and check_only flows
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "config.yaml").write_text(
+        """
+top_env: !env(int)? TOP_INT
+top_str: !str hello
+sec:
+  a: !str? null
+  b: !int? null
+""",
+        encoding="utf-8",
+    )
+    out_stub = tmp_path / "stub.pyi"
+    res_missing = sync_stubs(out=out_stub, check_only=True, root_env=str(proj))
+    assert not res_missing.up_to_date
+    assert res_missing.diagnostic is not None and res_missing.diagnostic.code == "E007"
+
+    res_written = sync_stubs(out=out_stub, check_only=False, root_env=str(proj))
+    assert res_written.up_to_date
+    stub_txt = out_stub.read_text(encoding="utf-8")
+    assert "top_env: _final[_int | None]" in stub_txt
+    assert "top_str: _final[_str]" in stub_txt
+    # Deduplicated None in union: _str | None | _int (not _str | None | _int | None)
+    assert "_str | None | _int" in stub_txt
+    assert stub_txt.count("| None | _int | None") == 0
+
+    res_ok = sync_stubs(out=out_stub, check_only=True, root_env=str(proj))
+    assert res_ok.up_to_date
+
+    # Corrupt stub -> stale E007
+    out_stub.write_bytes(b"\xff\xfe")
+    res_corrupt = sync_stubs(out=out_stub, check_only=True, root_env=str(proj))
+    assert not res_corrupt.up_to_date
+    assert res_corrupt.diagnostic is not None and res_corrupt.diagnostic.code == "E007"
+
+
+def test_stub_bottom_up_order_and_collision_disambiguation(tmp_path: Path) -> None:
+    (tmp_path / "config.yaml").write_text(
+        """
+train:
+  model:
+    lr: !float 0.01
+a_b:
+  c:
+    x: !int 1
+a:
+  b_c:
+    y: !str hi
+empty_sec: {}
+""",
+        encoding="utf-8",
+    )
+    loaded = load_config_ir(root_env=str(tmp_path), env_name=None)
+    stub = generate_stub(loaded.root)
+
+    # No from __future__ import annotations
+    assert "from __future__ import annotations" not in stub
+
+    # Valid Python AST
+    ast.parse(stub)
+
+    # Post-order: _TrainModel emitted before _Train
+    assert stub.index("class _TrainModel:") < stub.index("class _Train:")
+    # Deterministic numeric suffix disambiguation for a_b.c vs a.b_c
+    assert "class _ABC:" in stub
+    assert "class _ABC2:" in stub
+    assert "class _EmptySec:" in stub
+
+
+def test_unsynced_venv_fails_loudly_in_all_three_checkers(tmp_path: Path) -> None:
+    venv_dir, vpy, _pkg_dir = _create_isolated_venv(tmp_path)
+    work = tmp_path / "work"
+    work.mkdir()
+
+    # Unsynced: no __init__.pyi exists in site-packages/yamtype/
+    (work / "bad_unsynced.py").write_text(
+        "import yamtype as yp\nx = yp.anything\n",
+        encoding="utf-8",
+    )
+    (work / "ok_public_api.py").write_text(
+        "import yamtype as yp\nv: str = yp.__version__\nyp.check()\nyp.check(strict_env=False)\n",
+        encoding="utf-8",
+    )
+
+    bad_results = _run_checkers(work, venv_dir, vpy, "bad_unsynced.py")
+    for checker, (rc, out) in bad_results.items():
+        assert rc != 0, f"{checker} should fail on unsynced yp.anything, got:\n{out}"
+
+    ok_results = _run_checkers(work, venv_dir, vpy, "ok_public_api.py")
+    for checker, (rc, out) in ok_results.items():
+        assert rc == 0, f"{checker} should pass on yp.check() / __version__, got:\n{out}"
+
+
+def test_synced_venv_passes_valid_and_rejects_invalid_in_all_three_checkers(
+    tmp_path: Path,
+) -> None:
+    venv_dir, vpy, pkg_dir = _create_isolated_venv(tmp_path)
+    proj = tmp_path / "proj"
+    work = tmp_path / "work"
+    proj.mkdir()
+    work.mkdir()
+
+    (proj / "config.yaml").write_text(
+        """
+# Model hyperparameters
+model:
+  # Model family name
+  name: !enum(gemini-2.5-pro;resnet50) resnet50
+  # Decision threshold
+  threshold: !float(0.0;1.0) 0.5
+  layers: !int(1;1000) 50
+  tags: !list(str;min=1) [prod]
+  meta: !dict(str;int(ge=0))
+    version: 1
+  note: !str? null
+  workers: !env(int(1;64);default=4) MAX_WORKERS
+priors:
+  alpha: !float 0.1
+  beta: !float 0.9
+""",
+        encoding="utf-8",
+    )
+
+    # Test real default site-packages write by running `python -m yamtype._cli sync` inside venv
+    import ruamel.yaml as ruamel_mod
+
+    ruamel_parent = Path(ruamel_mod.__file__).resolve().parent.parent.parent
+    sync_env = dict(os.environ)
+    sync_env["VIRTUAL_ENV"] = str(venv_dir)
+    sync_env["YAMTYPE_ROOT"] = str(proj)
+    sync_env["PYTHONPATH"] = str(ruamel_parent)
+    sync_env.pop("YAMTYPE_ENV", None)
+    sync_proc = subprocess.run(
+        [str(vpy), "-m", "yamtype._cli", "sync"],
+        cwd=proj,
+        env=sync_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert sync_proc.returncode == 0, sync_proc.stderr
+    assert (pkg_dir / "__init__.pyi").is_file()
+
+    # Freshness check passes inside the same venv
+    check_proc = subprocess.run(
+        [str(vpy), "-m", "yamtype._cli", "sync", "--check"],
+        cwd=proj,
+        env=sync_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert check_proc.returncode == 0, check_proc.stderr
+
+    (work / "valid_usage.py").write_text(
+        """
+from collections.abc import Mapping
+import yamtype as yp
+
+yp.check()
+v: str = yp.__version__
+
+def fit(cfg: "yp._Model") -> float:
+    return cfg.threshold + cfg.layers
+
+score: float = fit(yp.model)
+name: str = yp.model.name
+thresh: float = yp.model["threshold"]
+layers: int = yp.model["layers"]
+tags: tuple[str, ...] = yp.model.tags
+meta: Mapping[str, int] = yp.model.meta
+note: str | None = yp.model.note
+workers: int = yp.model.workers
+
+total: float = 0.0
+for k, val in yp.priors:
+    _key: str = k
+    total += val
+
+priors_dict: dict[str, float] = dict(yp.priors)
+alpha_val: float = yp.priors["alpha"]
+count: int = len(yp.priors)
+present: bool = "alpha" in yp.priors
+""",
+        encoding="utf-8",
+    )
+
+    valid_results = _run_checkers(work, venv_dir, vpy, "valid_usage.py")
+    for checker, (rc, out) in valid_results.items():
+        assert rc == 0, f"{checker} failed on valid_usage.py:\n{out}"
+
+    # Wrong type assignment must fail in all 3 checkers
+    (work / "bad_type.py").write_text(
+        "import yamtype as yp\nbad: str = yp.model.threshold\n",
+        encoding="utf-8",
+    )
+    for checker, (rc, out) in _run_checkers(work, venv_dir, vpy, "bad_type.py").items():
+        assert rc != 0, f"{checker} should fail on bad_type.py, got:\n{out}"
+
+    # Unknown attribute must fail in all 3 checkers
+    (work / "bad_attr.py").write_text(
+        "import yamtype as yp\nx = yp.model.nonexistent_field\n",
+        encoding="utf-8",
+    )
+    for checker, (rc, out) in _run_checkers(work, venv_dir, vpy, "bad_attr.py").items():
+        assert rc != 0, f"{checker} should fail on bad_attr.py, got:\n{out}"
+
+    # Wrong type via __getitem__ overload must fail in all 3 checkers
+    (work / "bad_getitem.py").write_text(
+        'import yamtype as yp\nbad: str = yp.model["threshold"]\n',
+        encoding="utf-8",
+    )
+    for checker, (rc, out) in _run_checkers(work, venv_dir, vpy, "bad_getitem.py").items():
+        assert rc != 0, f"{checker} should fail on bad_getitem.py, got:\n{out}"
+
+    # Mutating a Final config field must fail in all 3 checkers
+    (work / "bad_mutate.py").write_text(
+        "import yamtype as yp\nyp.model.threshold = 0.9\n",
+        encoding="utf-8",
+    )
+    for checker, (rc, out) in _run_checkers(work, venv_dir, vpy, "bad_mutate.py").items():
+        assert rc != 0, f"{checker} should fail on bad_mutate.py, got:\n{out}"
+
+
+def test_collision_torture_test_in_all_three_checkers(tmp_path: Path) -> None:
+    venv_dir, vpy, pkg_dir = _create_isolated_venv(tmp_path)
+    proj = tmp_path / "proj"
+    work = tmp_path / "work"
+    proj.mkdir()
+    work.mkdir()
+
+    # Top-level keys: datetime, annotations, path, config
+    # Nested key: float
+    # Comment with C:\users\name and """
+    (proj / "config.yaml").write_text(
+        r'''
+# Comment with C:\users\name and """ triple quotes
+datetime:
+  created: !datetime 2026-12-30T10:00:00Z
+  day: !date 2026-12-30
+annotations:
+  label: !str v1
+  float: !float 0.5  # Windows path C:\users\name and """ here
+  rate: !float 0.25
+path:
+  data_dir: !path data
+config:
+  url: !url https://example.com
+  check: !bool true
+''',
+        encoding="utf-8",
+    )
+
+    sync_res = sync_stubs(out=pkg_dir / "__init__.pyi", root_env=str(proj))
+    assert sync_res.up_to_date
+
+    (work / "torture.py").write_text(
+        """
+import datetime as dt
+from pathlib import Path
+import yamtype as yp
+
+c: dt.datetime = yp.datetime.created
+d: dt.date = yp.datetime.day
+lbl: str = yp.annotations.label
+flt: float = yp.annotations.float
+rate: float = yp.annotations.rate
+p: Path = yp.path.data_dir
+u: str = yp.config.url
+chk: bool = yp.config.check
+""",
+        encoding="utf-8",
+    )
+
+    results = _run_checkers(work, venv_dir, vpy, "torture.py")
+    for checker, (rc, out) in results.items():
+        assert rc == 0, f"{checker} failed on collision torture test:\n{out}"
+
+
+def test_strict_checkers_with_quoted_section_unicode_and_tricky_keys(tmp_path: Path) -> None:
+    venv_dir, vpy, pkg_dir = _create_isolated_venv(tmp_path)
+    proj = tmp_path / "proj"
+    work = tmp_path / "work"
+    proj.mkdir()
+    work.mkdir()
+
+    (proj / "config.yaml").write_text(
+        """
+café:
+  größe: !float 1.5
+  \U00020000: !int 9
+tricky:
+  self: !str me
+  key: !int 7
+  str: !str hello
+  float: !float 2.5
+  Final: !str fin
+  Literal: !str lit
+  overload: !str ov
+  model_name: !enum(gemini-2.5-pro;it's-ok;v1_0) it's-ok
+  nested: !dict(str;list(int?)?)
+    a: [1, null, 2]
+    b: null
+empty_sec: {}
+""",
+        encoding="utf-8",
+    )
+
+    sync_res = sync_stubs(out=pkg_dir / "__init__.pyi", root_env=str(proj))
+    assert sync_res.up_to_date
+    stub_text = (pkg_dir / "__init__.pyi").read_text(encoding="utf-8")
+    assert "__all__" in stub_text
+    assert '"_Tricky"' in stub_text
+    assert '"_str"' not in stub_text
+    assert "\\ud840" not in stub_text
+
+    (work / "strict_user.py").write_text(
+        """
+from collections.abc import Mapping
+import yamtype as yp
+
+g: float = yp.café.größe
+non_bmp_item: int = yp.café["\U00020000"]
+s: str = yp.tricky.self
+k: int = yp.tricky.key
+n: Mapping[str, tuple[int | None, ...] | None] = yp.tricky.nested
+empty_dict: dict[str, object] = dict(yp.empty_sec)
+
+def use_section(cfg: "yp._Tricky") -> str:
+    return cfg.self
+
+out: str = use_section(yp.tricky)
+""",
+        encoding="utf-8",
+    )
+
+    results = _run_checkers(work, venv_dir, vpy, "strict_user.py", strict=True)
+    for checker, (rc, out) in results.items():
+        assert rc == 0, f"{checker} failed on strict_user.py:\n{out}"
+
+
+def test_strict_checkers_soft_keywords_builtins_nested_containers_and_disambiguation(
+    tmp_path: Path,
+) -> None:
+    venv_dir, vpy, pkg_dir = _create_isolated_venv(tmp_path)
+    proj = tmp_path / "proj"
+    work = tmp_path / "work"
+    proj.mkdir()
+    work.mkdir()
+
+    (proj / "config.yaml").write_text(
+        """
+type:
+  match: !str exact
+  case: !int 1
+match:
+  case: !bool true
+case:
+  type: !float 2.5
+str:
+  val: !str hello
+int:
+  val: !int 42
+bool:
+  val: !bool false
+float:
+  val: !float 3.14
+object:
+  val: !str obj
+tuple:
+  val: !list(int) [1, 2]
+dict:
+  val: !dict(str;int)
+    a: 1
+train:
+  model:
+    lr: !float(0.0;1.0) 0.01
+    records: !list(dict(str;int))
+      - a: 1
+    matrix: !dict(str;dict(str;int))
+      row1:
+        x: 2
+a_b:
+  c:
+    x: !int 10
+a:
+  b_c:
+    y: !str hi
+""",
+        encoding="utf-8",
+    )
+
+    sync_res = sync_stubs(out=pkg_dir / "__init__.pyi", root_env=str(proj))
+    assert sync_res.up_to_date
+
+    (work / "valid_edge.py").write_text(
+        """
+from collections.abc import Mapping
+import yamtype as yp
+
+t_match: str = yp.type.match
+t_case: int = yp.type.case
+m_case: bool = yp.match.case
+c_type: float = yp.case.type
+
+s_val: str = yp.str.val
+i_val: int = yp.int.val
+b_val: bool = yp.bool.val
+f_val: float = yp.float.val
+o_val: str = yp.object.val
+tup_val: tuple[int, ...] = yp.tuple.val
+d_val: Mapping[str, int] = yp.dict.val
+
+def use_train_model(m: "yp._TrainModel") -> tuple[float, int, int]:
+    recs: tuple[Mapping[str, int], ...] = m.records
+    mat: Mapping[str, Mapping[str, int]] = m.matrix
+    return (m.lr, recs[0]["a"], mat["row1"]["x"])
+
+def use_disambiguated(first: "yp._ABC", second: "yp._ABC2") -> tuple[int, str]:
+    return (first.x, second.y)
+
+r1: tuple[float, int, int] = use_train_model(yp.train.model)
+r2: tuple[int, str] = use_disambiguated(yp.a_b.c, yp.a.b_c)
+""",
+        encoding="utf-8",
+    )
+
+    for checker, (rc, out) in _run_checkers(
+        work, venv_dir, vpy, "valid_edge.py", strict=True
+    ).items():
+        assert rc == 0, f"{checker} failed on valid_edge.py:\n{out}"
+
+    # Verify strict checkers reject wrong nested container types & swapped disambiguated sections
+    (work / "bad_nested_type.py").write_text(
+        'import yamtype as yp\nbad: str = yp.train.model.matrix["row1"]["x"]\n',
+        encoding="utf-8",
+    )
+    for checker, (rc, out) in _run_checkers(
+        work, venv_dir, vpy, "bad_nested_type.py", strict=True
+    ).items():
+        assert rc != 0, f"{checker} should fail on bad_nested_type.py:\n{out}"
+
+    (work / "bad_nested_mutate.py").write_text(
+        'import yamtype as yp\nyp.train.model.records[0]["a"] = 5\n',
+        encoding="utf-8",
+    )
+    for checker, (rc, out) in _run_checkers(
+        work, venv_dir, vpy, "bad_nested_mutate.py", strict=True
+    ).items():
+        assert rc != 0, f"{checker} should fail on bad_nested_mutate.py:\n{out}"
+
+    (work / "bad_disambiguated.py").write_text(
+        'import yamtype as yp\ndef f(x: "yp._ABC") -> int:\n    return x.x\nf(yp.a.b_c)\n',
+        encoding="utf-8",
+    )
+    for checker, (rc, out) in _run_checkers(
+        work, venv_dir, vpy, "bad_disambiguated.py", strict=True
+    ).items():
+        assert rc != 0, f"{checker} should fail on bad_disambiguated.py:\n{out}"
+
+
+def test_clean_room_wheel_build_install_and_end_to_end(tmp_path: Path) -> None:
+    """Build a real wheel offline with Hatchling, unpack into a fresh venv, and test E2E."""
+    repo_root = Path(__file__).resolve().parent.parent
+    dist_dir = tmp_path / "dist"
+    dist_dir.mkdir()
+
+    build_proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; from hatchling.build import build_wheel; print(build_wheel(sys.argv[1]))",
+            str(dist_dir),
+        ],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert build_proc.returncode == 0, build_proc.stderr
+    wheels = list(dist_dir.glob("yamtype-*.whl"))
+    assert len(wheels) == 1
+    wheel_path = wheels[0]
+
+    with zipfile.ZipFile(wheel_path) as zf:
+        names = set(zf.namelist())
+        assert "yamtype/__init__.py" in names
+        assert "yamtype/py.typed" in names
+        assert "yamtype/__init__.pyi" not in names
+
+    # Create a clean-room venv and unpack the built wheel into its site-packages
+    venv_dir = tmp_path / "clean_venv"
+    venv.create(venv_dir, symlinks=(os.name != "nt"), with_pip=False)
+    py_ver = f"python{sys.version_info.major}.{sys.version_info.minor}"
+    site_packages = venv_dir / "lib" / py_ver / "site-packages"
+    if not site_packages.is_dir():
+        site_packages = venv_dir / "Lib" / "site-packages"
+    with zipfile.ZipFile(wheel_path) as zf:
+        zf.extractall(site_packages)
+
+    vpy = venv_dir / "bin" / "python"
+    if not vpy.is_file():
+        vpy = venv_dir / "Scripts" / "python.exe"
+
+    import ruamel.yaml as ruamel_mod
+
+    ruamel_parent = Path(ruamel_mod.__file__).resolve().parent.parent.parent
+
+    proj = tmp_path / "proj"
+    other = tmp_path / "other"
+    proj.mkdir()
+    other.mkdir()
+    (proj / "config.yaml").write_text(
+        "model:\n  lr: !float(0.0;1.0) 0.05\n  secret: !env(str;default=dev%20tok) E2E_TOK\n",
+        encoding="utf-8",
+    )
+    (proj / "config.prod.yaml").write_text("model:\n  lr: 0.01\n", encoding="utf-8")
+
+    run_env = dict(os.environ)
+    run_env["VIRTUAL_ENV"] = str(venv_dir)
+    run_env["PYTHONPATH"] = str(ruamel_parent)
+    run_env.pop("YAMTYPE_ROOT", None)
+    run_env.pop("YAMTYPE_ENV", None)
+    run_env.pop("E2E_TOK", None)
+
+    # Check, sync, sync --check, and runtime read (including chdir after yp.check())
+    for args in (
+        ["-m", "yamtype._cli", "--version"],
+        ["-m", "yamtype._cli", "check", "--strict-env"],
+        ["-m", "yamtype._cli", "sync"],
+        ["-m", "yamtype._cli", "sync", "--check"],
+    ):
+        proc = subprocess.run(
+            [str(vpy), *args], cwd=proj, env=run_env, capture_output=True, text=True, check=False
+        )
+        assert proc.returncode == 0, f"{args}: {proc.stdout}\n{proc.stderr}"
+
+    runtime_proc = subprocess.run(
+        [
+            str(vpy),
+            "-c",
+            f"import os, yamtype as yp; yp.check(); os.chdir({str(other)!r}); "
+            "assert yp.model.lr == 0.05; assert yp.model.secret == 'dev tok'",
+        ],
+        cwd=proj,
+        env=run_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert runtime_proc.returncode == 0, runtime_proc.stderr
+
+    # Verify pyright strict, mypy strict, and ty pass against the synced wheel
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "app.py").write_text(
+        'import yamtype as yp\ndef f(m: "yp._Model") -> float:\n    return m.lr\n'
+        "x: float = f(yp.model)\ns: str = yp.model.secret\n",
+        encoding="utf-8",
+    )
+    for name, (rc, out) in _run_checkers(work, venv_dir, vpy, "app.py", strict=True).items():
+        assert rc == 0, f"{name} failed:\n{out}"

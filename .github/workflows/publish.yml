@@ -1,0 +1,76 @@
+name: Publish to PyPI
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build & Verify Distribution
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.11"
+      - run: uv sync --frozen
+      - run: uv run --no-sync pytest -v
+      - run: uv build
+      - name: Verify built distributions
+        run: |
+          uv run --no-sync python - <<'PY'
+          import pathlib
+          import sys
+          import tarfile
+          import zipfile
+
+          dist = pathlib.Path("dist")
+          wheels = list(dist.glob("yamtype-*.whl"))
+          sdists = list(dist.glob("yamtype-*.tar.gz"))
+          assert len(wheels) == 1, f"Expected 1 wheel, found {wheels}"
+          assert len(sdists) == 1, f"Expected 1 sdist, found {sdists}"
+
+          def check_members(kind: str, names: list[str]) -> None:
+              for name in names:
+                  parts = pathlib.PurePosixPath(name).parts
+                  base = parts[-1] if parts else ""
+                  if base == "__init__.pyi" or base.startswith(".env"):
+                      sys.exit(f"Forbidden file {name!r} found in {kind}")
+
+          with zipfile.ZipFile(wheels[0]) as zf:
+              w_names = zf.namelist()
+              check_members("wheel", w_names)
+              assert "yamtype/__init__.py" in w_names, "Missing yamtype/__init__.py in wheel"
+              assert "yamtype/py.typed" in w_names, "Missing yamtype/py.typed in wheel"
+
+          with tarfile.open(sdists[0], "r:gz") as tf:
+              s_names = tf.getnames()
+              check_members("sdist", s_names)
+
+          print(f"Verified {wheels[0].name} and {sdists[0].name}")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+  publish:
+    name: Publish to PyPI (OIDC)
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/yamtype
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1
