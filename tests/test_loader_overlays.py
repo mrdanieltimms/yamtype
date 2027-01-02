@@ -452,7 +452,6 @@ model:
 
     # Overlay structural error cases via load_config_ir
     overlay_error_cases = [
-        ("", "E006"),
         ("- 1\n", "E006"),
         ("!dict(str;int)\na: 1\n", "E008"),
         ("!str model:\n  lr: 0.2\n", "E008"),
@@ -1003,7 +1002,7 @@ def test_discover_overlays_respects_excluded_parent_dirs_and_preserves_leaf_meta
     assert leaves["secret"].source_file == "sub/app.prod.yaml"
     assert leaves["secret"].source_line == 4
     assert leaves["secret"].overridden is True
-    assert leaves["secret"].env_var == "MY_SECRET"
+    assert leaves["secret"].env_var is None
     assert leaves["secret"].value == "prod_literal"
 
 

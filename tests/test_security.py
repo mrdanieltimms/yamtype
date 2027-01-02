@@ -1229,7 +1229,7 @@ def test_medium1_stub_permissions_0o644_and_out_symlink_replacement(tmp_path: Pa
     assert res_link.up_to_date
     assert not link_out.is_symlink()
     assert link_out.is_file()
-    assert "class _Model:" in link_out.read_text(encoding="utf-8")
+    assert "class _Model(" in link_out.read_text(encoding="utf-8")
     assert victim.read_text(encoding="utf-8") == "ORIGINAL_VICTIM_CONTENT_DO_NOT_OVERWRITE"
 
     # 3. --out pointing to a symlink-to-directory also atomically replaces the symlink
@@ -1622,7 +1622,7 @@ def test_dotenv_multiline_line_number_tracking_and_valid_hash_values(
     }
 
 
-def test_overlay_literal_over_env_key_is_redacted_in_repr_pickle_and_all_errors(
+def test_overlay_literal_over_env_key_reflects_literal_while_real_env_stays_masked(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import copy
@@ -1631,91 +1631,52 @@ def test_overlay_literal_over_env_key_is_redacted_in_repr_pickle_and_all_errors(
     import yamtype as yp
     from yamtype._cli import main as cli_main
 
-    canary = "OVERLAY_SECRET_CANARY_9876"
+    literal_val = "prod-literal-override-value"
+    real_env_secret = "REAL_ENV_SECRET_CANARY_9876"
     _write_cfg(
         tmp_path / "config.yaml",
         "top_key: !env(str) TOP_OV_KEY\n"
         "s:\n"
         "  key: !env(str) OV_KEY\n"
-        "  short: !env(str(max=3)) OV_SHORT\n"
-        "  port: !env(int(1;65535)) OV_PORT\n"
-        "  rate: !env(float(0.0;1.0)) OV_RATE\n"
-        "  flag: !env(bool) OV_FLAG\n"
-        "  mode: !env(enum(a;b)) OV_MODE\n"
-        "  day: !env(date) OV_DAY\n"
-        "  ts: !env(datetime) OV_TS\n"
-        "  cert: !env(path(exists)) OV_CERT\n"
-        "  url: !env(url) OV_URL\n",
+        "  real_secret: !env(str) REAL_OV_SECRET\n"
+        "  port: !env(int(1;65535)) OV_PORT\n",
     )
     _write(
         tmp_path / "config.prod.yaml",
-        f"top_key: {canary}\ns:\n  key: {canary}\n",
+        f"top_key: {literal_val}\ns:\n  key: {literal_val}\n",
     )
     monkeypatch.setenv("YAMTYPE_ROOT", str(tmp_path))
     monkeypatch.setenv("YAMTYPE_ENV", "prod")
+    monkeypatch.setenv("REAL_OV_SECRET", real_env_secret)
+    monkeypatch.setenv("OV_KEY", "IGNORED_ENV_SECRET_777")
     yp.reload()
 
-    assert yp.top_key == canary  # type: ignore[attr-defined]
-    assert yp.s.key == canary  # type: ignore[attr-defined]
+    assert yp.top_key == literal_val  # type: ignore[attr-defined]
+    assert yp.s.key == literal_val  # type: ignore[attr-defined]
+    assert yp.s.real_secret == real_env_secret  # type: ignore[attr-defined]
+
+    # Literal overlay override reflects literal value; genuine !env remains masked
     s_repr = repr(yp.s)  # type: ignore[attr-defined]
-    assert canary not in s_repr
-    assert "key=<$OV_KEY>" in s_repr
+    assert f"key={literal_val!r}" in s_repr
+    assert "real_secret=<$REAL_OV_SECRET>" in s_repr
+    assert real_env_secret not in s_repr
+    assert "IGNORED_ENV_SECRET_777" not in s_repr
     assert "port=<$OV_PORT>" in s_repr
-    assert canary not in str(yp.to_dict())
-    assert yp.to_dict()["top_key"] == "<$TOP_OV_KEY>"
-    assert yp.to_dict(yp.s)["key"] == "<$OV_KEY>"  # type: ignore[attr-defined]
+    assert real_env_secret not in str(yp.to_dict())
+    assert yp.to_dict()["top_key"] == literal_val
+    assert yp.to_dict(yp.s)["key"] == literal_val  # type: ignore[attr-defined]
+    assert yp.to_dict(yp.s)["real_secret"] == "<$REAL_OV_SECRET>"  # type: ignore[attr-defined]
 
-    # Pickled/unpickled and deepcopied section preserves redaction in repr() and to_dict()
+    # Pickled/unpickled and deepcopied section preserves literal value and masks real !env
     for cloned in (pickle.loads(pickle.dumps(yp.s)), copy.deepcopy(yp.s)):  # type: ignore[attr-defined]
-        assert canary not in repr(cloned)
-        assert "key=<$OV_KEY>" in repr(cloned)
-        assert yp.to_dict(cloned)["key"] == "<$OV_KEY>"
+        assert real_env_secret not in repr(cloned)
+        assert f"key={literal_val!r}" in repr(cloned)
+        assert "real_secret=<$REAL_OV_SECRET>" in repr(cloned)
+        assert yp.to_dict(cloned)["key"] == literal_val
+        assert yp.to_dict(cloned)["real_secret"] == "<$REAL_OV_SECRET>"
 
-    # Non-scalar or explicitly tagged overlay overrides over !env never leak canary
-    for non_scalar_yaml, expected_code in (
-        (f"s:\n  key:\n    - {canary}\n", "E002"),
-        (f"s:\n  key:\n    nested: {canary}\n", "E002"),
-        (f"s:\n  key: !str {canary}\n", "E008"),
-    ):
-        _write(tmp_path / "config.bad.yaml", non_scalar_yaml)
-        with pytest.raises(YamtypeError) as exc_ns:
-            load_config_ir(root_env=str(tmp_path), env_name="bad")
-        assert [d.code for d in exc_ns.value.diagnostics] == [expected_code]
-        assert canary not in str(exc_ns.value)
-        assert canary not in str(exc_ns.value.diagnostics)
-
-    # Every scalar failure mode in an overlay over !env redacts the literal in errors & CLI
-    bad_overrides = [
-        ('s:\n  key: ""\n', "<$OV_KEY>"),
-        (f"s:\n  short: {canary}\n", "<$OV_SHORT>"),
-        (f"s:\n  port: {canary}\n", "<$OV_PORT>"),
-        ('s:\n  port: "1234"\n', "<$OV_PORT>"),
-        ("s:\n  port: 99999\n", "<$OV_PORT>"),
-        (f"s:\n  rate: {canary}\n", "<$OV_RATE>"),
-        (f"s:\n  flag: {canary}\n", "<$OV_FLAG>"),
-        (f"s:\n  mode: {canary}\n", "<$OV_MODE>"),
-        (f"s:\n  day: {canary}\n", "<$OV_DAY>"),
-        (f"s:\n  ts: {canary}\n", "<$OV_TS>"),
-        (f"s:\n  cert: /missing/{canary}.pem\n", "<$OV_CERT>"),
-        (f"s:\n  url: https://user:{canary}@bad host/\n", "<$OV_URL>"),
-    ]
-    for ov_yaml, expected_token in bad_overrides:
-        _write(tmp_path / "config.bad.yaml", ov_yaml)
-        with pytest.raises(YamtypeError) as exc:
-            load_config_ir(root_env=str(tmp_path), env_name="bad")
-        assert canary not in str(exc.value)
-        assert canary not in str(exc.value.diagnostics)
-        assert expected_token in exc.value.diagnostics[0].message
-        assert exc.value.diagnostics[0].value == expected_token
-
-        # Also verify non-active overlay checked by check_project(check_all_overlays=True)
-        res_all = check_project(root_env=str(tmp_path), env_name=None, check_all_overlays=True)
-        assert [d.code for d in res_all.diagnostics] == ["E002"]
-        assert canary not in str(res_all.diagnostics)
-        assert expected_token in res_all.diagnostics[0].message
-
-    # Verify CLI check --json never leaks bad overlay literal either
-    _write(tmp_path / "config.bad.yaml", f"s:\n  port: {canary}\n")
+    # Invalid literal in overlay over !env reports the literal value (never false <$OV_PORT>)
+    _write(tmp_path / "config.bad.yaml", "s:\n  port: 99999\n")
     monkeypatch.delenv("YAMTYPE_ENV", raising=False)
     import io
 
@@ -1728,8 +1689,8 @@ def test_overlay_literal_over_env_key_is_redacted_in_repr_pickle_and_all_errors(
         sys.stdout = old_stdout
     assert rc == 1
     out_json = buf.getvalue()
-    assert canary not in out_json
-    assert "<$OV_PORT>" in out_json
+    assert "99999" in out_json
+    assert "<$OV_PORT>" not in out_json
 
 
 def test_interrupt_mid_dotenv_read_parse_and_validate_scrubs_all_frame_locals(
@@ -1923,39 +1884,3 @@ def test_interrupt_mid_dotenv_read_parse_and_validate_scrubs_all_frame_locals(
     _run_with_interrupt("resolve", "val", cell.resolve)
     assert cell.resolve() == f"{canary}_PLAIN"
     _run_with_interrupt("resolve", "hit", cell.resolve)
-
-    # Overlay literal over !env interrupted inside validate_yaml_node scrubs raw_val/plain_val
-    _write_cfg(tmp_path / "config.yaml", "s:\n  key: !env(str) OV_KEY\n")
-    _write(tmp_path / "config.prod.yaml", f"s:\n  key: {canary}\n")
-    fired_ov = False
-
-    def _ov_tracer(frame: FrameType, event: str, arg: object) -> object:
-        nonlocal fired_ov
-        del arg
-        if (
-            not fired_ov
-            and event == "line"
-            and frame.f_code.co_name == "validate_yaml_node"
-            and str(Path(frame.f_code.co_filename).resolve()).startswith(src_root)
-            and frame.f_locals.get("raw_val") == canary
-        ):
-            fired_ov = True
-            raise KeyboardInterrupt("simulated mid-overlay interrupt")
-        return _ov_tracer
-
-    sys.settrace(_ov_tracer)
-    try:
-        with pytest.raises(KeyboardInterrupt) as ov_exc:
-            load_config_ir(root_env=str(tmp_path), env_name="prod")
-    finally:
-        sys.settrace(None)
-    assert fired_ov
-    tb = ov_exc.value.__traceback__
-    checked_vyn = False
-    while tb is not None:
-        if tb.tb_frame.f_code.co_name == "validate_yaml_node":
-            checked_vyn = True
-            assert tb.tb_frame.f_locals.get("raw_val") in (None, "")
-            assert tb.tb_frame.f_locals.get("plain_val") in (None, "")
-        tb = tb.tb_next
-    assert checked_vyn

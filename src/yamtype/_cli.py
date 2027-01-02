@@ -2,17 +2,18 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from collections.abc import Sequence
 from pathlib import Path
 from typing import TextIO
 
 from . import __version__
-from ._discovery import rel_posix_under_root
+from ._discovery import find_config_root, rel_posix_under_root
 from ._grammar import Diagnostic, YamtypeError
 from ._loader import USE_ENVIRON, check_project, load_config_ir
 from ._stubs import VenvMismatchError, sync_stubs
-from ._tree import format_tree_human, format_tree_json
+from ._tree import build_tree_error_payload, format_tree_human, format_tree_json
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -38,6 +39,19 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Require and validate all !env variables against os.environ/.env/default.",
     )
     check_parser.add_argument(
+        "--env",
+        dest="env_name",
+        default=None,
+        help=(
+            "Scope --strict-env validation to a specific overlay environment (ignores YAMTYPE_ENV)."
+        ),
+    )
+    check_parser.add_argument(
+        "--fail-on-warnings",
+        action="store_true",
+        help="Exit with code 1 if any warnings (e.g. W001, W002) are emitted.",
+    )
+    check_parser.add_argument(
         "--json",
         action="store_true",
         dest="as_json",
@@ -52,16 +66,23 @@ def _build_parser() -> argparse.ArgumentParser:
         "--check",
         action="store_true",
         dest="check_only",
-        help=(
-            "Verify that the existing stub matches discovered !yamtype files verbatim "
-            "(exit 1 if stale)."
-        ),
+        help=("Verify that the existing stub matches discovered !yamtype files (exit 1 if stale)."),
     )
     sync_parser.add_argument(
         "--out",
         type=Path,
         default=None,
         help="Write (or check) the stub at a custom file path instead of site-packages.",
+    )
+    sync_parser.add_argument(
+        "--no-line-numbers",
+        action="store_true",
+        help="Omit :line numbers from stub docstrings to avoid churn on blank-line edits.",
+    )
+    sync_parser.add_argument(
+        "--semantic",
+        action="store_true",
+        help="With --check, ignore docstrings and line numbers and check only type signatures.",
     )
 
     tree_parser = subparsers.add_parser(
@@ -107,76 +128,153 @@ def _safe_print(text: str, *, file: TextIO | None = None) -> None:
             print(text.encode("ascii", errors="backslashreplace").decode("ascii"), file=stream)
 
 
-def _print_diagnostics(
+def _best_effort_root_str() -> str | None:
+    try:
+        return str(find_config_root(USE_ENVIRON))
+    except (FileNotFoundError, YamtypeError):
+        return None
+
+
+def _check_json_payload(
+    *,
+    ok: bool,
+    root: str | None,
+    files: Sequence[str],
+    overlays: Sequence[str],
+    diagnostics: Sequence[Diagnostic],
+    warnings: Sequence[Diagnostic],
+    skipped_subprojects: Sequence[str],
+    missing_dotenv: str | None,
+) -> dict[str, object]:
+    return {
+        "ok": ok,
+        "root": root,
+        "files": list(files),
+        "overlays": list(overlays),
+        "diagnostics": [d.to_dict() for d in diagnostics],
+        "warnings": [w.to_dict() for w in warnings],
+        "skipped_subprojects": list(skipped_subprojects),
+        "missing_dotenv": missing_dotenv,
+    }
+
+
+def _print_human_diagnostics(
     diagnostics: Sequence[Diagnostic],
     *,
-    as_json: bool,
     warnings: Sequence[Diagnostic] = (),
-    include_warnings_key: bool = False,
     missing_dotenv: str | None = None,
-    include_missing_dotenv_key: bool = False,
 ) -> None:
-    if as_json:
-        payload: dict[str, object] = {
-            "ok": len(diagnostics) == 0,
-            "diagnostics": [d.to_dict() for d in diagnostics],
-        }
-        if include_warnings_key or warnings:
-            payload["warnings"] = [w.to_dict() for w in warnings]
-        if include_missing_dotenv_key or missing_dotenv is not None:
-            payload["missing_dotenv"] = missing_dotenv
-        print(json.dumps(payload, indent=2))
-    else:
-        for diag in diagnostics:
-            _safe_print(diag.format_human(), file=sys.stderr)
-        for warn in warnings:
-            _safe_print(warn.format_human(), file=sys.stderr)
-        if missing_dotenv is not None and (
-            not diagnostics or any(d.code == "E005" for d in diagnostics)
-        ):
-            _safe_print(
-                f"Note: configured dotenv file {missing_dotenv!r} not found "
-                "(ignored; set YAMTYPE_DOTENV=0 to silence)",
-                file=sys.stderr,
-            )
+    for diag in diagnostics:
+        _safe_print(diag.format_human(), file=sys.stderr)
+    for warn in warnings:
+        _safe_print(warn.format_human(), file=sys.stderr)
+    if missing_dotenv is not None and (
+        not diagnostics or any(d.code == "E005" for d in diagnostics)
+    ):
+        _safe_print(
+            f"Note: configured dotenv file {missing_dotenv!r} not found "
+            "(ignored; set YAMTYPE_DOTENV=0 to silence)",
+            file=sys.stderr,
+        )
 
 
-def _cmd_check(*, strict_env: bool, as_json: bool) -> int:
+def _cmd_check(
+    *,
+    strict_env: bool,
+    env_name: str | None,
+    fail_on_warnings: bool,
+    as_json: bool,
+) -> int:
     try:
-        result = check_project(strict_env=strict_env, check_all_overlays=True)
+        result = check_project(
+            env_name=env_name,
+            env_source="--env" if env_name is not None else "YAMTYPE_ENV",
+            ignore_overlay=(env_name is None),
+            strict_env=strict_env,
+            check_all_overlays=True,
+        )
     except FileNotFoundError as exc:
-        _safe_print(f"error: {exc}", file=sys.stderr)
+        if as_json:
+            payload = _check_json_payload(
+                ok=False,
+                root=_best_effort_root_str(),
+                files=(),
+                overlays=(),
+                diagnostics=(Diagnostic(code="E006", message=str(exc)),),
+                warnings=(),
+                skipped_subprojects=(),
+                missing_dotenv=None,
+            )
+            print(json.dumps(payload, indent=2))
+        else:
+            _safe_print(f"error: {exc}", file=sys.stderr)
         return 2
     except YamtypeError as exc:
-        _print_diagnostics(
-            exc.diagnostics,
-            as_json=as_json,
-            include_warnings_key=True,
-            include_missing_dotenv_key=True,
-        )
+        if as_json:
+            payload = _check_json_payload(
+                ok=False,
+                root=_best_effort_root_str(),
+                files=(),
+                overlays=(),
+                diagnostics=exc.diagnostics,
+                warnings=(),
+                skipped_subprojects=(),
+                missing_dotenv=None,
+            )
+            print(json.dumps(payload, indent=2))
+        else:
+            _print_human_diagnostics(exc.diagnostics)
         return 1
 
-    if result.diagnostics:
-        _print_diagnostics(
-            result.diagnostics,
-            as_json=as_json,
-            warnings=result.warnings,
-            include_warnings_key=True,
-            missing_dotenv=result.missing_dotenv,
-            include_missing_dotenv_key=True,
-        )
+    resolved_root = result.root_path.resolve()
+    rel_files = [
+        rel_posix_under_root(p, resolved_root, root_resolved=True) for p in result.config_files
+    ]
+    rel_overlays = [
+        rel_posix_under_root(p, resolved_root, root_resolved=True) for p in result.overlay_files
+    ]
+    failed_on_warnings = fail_on_warnings and bool(result.warnings)
+    has_failure = bool(result.diagnostics) or failed_on_warnings
+
+    if has_failure:
+        if as_json:
+            payload = _check_json_payload(
+                ok=False,
+                root=str(result.root_path),
+                files=rel_files,
+                overlays=rel_overlays,
+                diagnostics=result.diagnostics,
+                warnings=result.warnings,
+                skipped_subprojects=result.skipped_subprojects,
+                missing_dotenv=result.missing_dotenv,
+            )
+            print(json.dumps(payload, indent=2))
+        else:
+            _print_human_diagnostics(
+                result.diagnostics,
+                warnings=result.warnings,
+                missing_dotenv=result.missing_dotenv,
+            )
+            if not result.diagnostics and failed_on_warnings:
+                w_count = len(result.warnings)
+                w_word = "warning" if w_count == 1 else "warnings"
+                _safe_print(
+                    f"FAIL: {w_count} {w_word} treated as error (--fail-on-warnings)",
+                    file=sys.stderr,
+                )
         return 1
 
     if as_json:
-        payload: dict[str, object] = {
-            "ok": True,
-            "files": [str(p) for p in result.config_files],
-            "overlays": [str(p) for p in result.overlay_files],
-            "diagnostics": [],
-            "warnings": [w.to_dict() for w in result.warnings],
-            "skipped_subprojects": list(result.skipped_subprojects),
-            "missing_dotenv": result.missing_dotenv,
-        }
+        payload = _check_json_payload(
+            ok=True,
+            root=str(result.root_path),
+            files=rel_files,
+            overlays=rel_overlays,
+            diagnostics=(),
+            warnings=result.warnings,
+            skipped_subprojects=result.skipped_subprojects,
+            missing_dotenv=result.missing_dotenv,
+        )
         print(json.dumps(payload, indent=2))
     else:
         for warn in result.warnings:
@@ -184,16 +282,15 @@ def _cmd_check(*, strict_env: bool, as_json: bool) -> int:
         file_count = len(result.config_files)
         ov_count = len(result.overlay_files)
         warn_count = len(result.warnings)
-        if file_count == 1:
-            file_label = rel_posix_under_root(result.config_files[0], result.root_path)
-        else:
-            file_label = f"{file_count} files"
+        file_label = rel_files[0] if file_count == 1 else f"{file_count} files"
         if ov_count == 0:
             summary = f"OK: {file_label} valid"
         elif ov_count == 1:
             summary = f"OK: {file_label} (+ 1 overlay) valid"
         else:
             summary = f"OK: {file_label} (+ {ov_count} overlays) valid"
+        if result.active_env is not None:
+            summary += f" (env: {result.active_env})"
         if warn_count == 1:
             summary += " (1 warning)"
         elif warn_count > 1:
@@ -218,14 +315,28 @@ def _cmd_check(*, strict_env: bool, as_json: bool) -> int:
     return 0
 
 
-def _cmd_sync(*, check_only: bool, out: Path | None) -> int:
+def _cmd_sync(
+    *,
+    check_only: bool,
+    out: Path | None,
+    include_line_numbers: bool,
+    semantic: bool,
+) -> int:
+    if semantic and not check_only:
+        _safe_print("error: --semantic can only be used with --check", file=sys.stderr)
+        return 2
     try:
-        result = sync_stubs(out=out, check_only=check_only)
+        result = sync_stubs(
+            out=out,
+            check_only=check_only,
+            include_line_numbers=include_line_numbers,
+            semantic=semantic,
+        )
     except (FileNotFoundError, VenvMismatchError, OSError) as exc:
         _safe_print(f"error: {exc}", file=sys.stderr)
         return 2
     except YamtypeError as exc:
-        _print_diagnostics(exc.diagnostics, as_json=False)
+        _print_human_diagnostics(exc.diagnostics)
         return 1
 
     if not result.up_to_date:
@@ -241,16 +352,33 @@ def _cmd_sync(*, check_only: bool, out: Path | None) -> int:
 
 
 def _cmd_tree(*, env_name: str | None, as_json: bool) -> int:
+    effective_env_label = env_name if env_name is not None else os.environ.get("YAMTYPE_ENV")
     try:
         loaded = load_config_ir(
             env_name=USE_ENVIRON if env_name is None else env_name,
             env_source="YAMTYPE_ENV" if env_name is None else "--env",
         )
     except FileNotFoundError as exc:
-        _safe_print(f"error: {exc}", file=sys.stderr)
+        if as_json:
+            payload = build_tree_error_payload(
+                (Diagnostic(code="E006", message=str(exc)),),
+                env_name=effective_env_label,
+                root=_best_effort_root_str(),
+            )
+            print(json.dumps(payload, indent=2))
+        else:
+            _safe_print(f"error: {exc}", file=sys.stderr)
         return 2
     except YamtypeError as exc:
-        _print_diagnostics(exc.diagnostics, as_json=as_json)
+        if as_json:
+            payload = build_tree_error_payload(
+                exc.diagnostics,
+                env_name=effective_env_label,
+                root=_best_effort_root_str(),
+            )
+            print(json.dumps(payload, indent=2))
+        else:
+            _print_human_diagnostics(exc.diagnostics)
         return 1
 
     if as_json:
@@ -269,9 +397,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.command == "check":
-        return _cmd_check(strict_env=bool(args.strict_env), as_json=bool(args.as_json))
+        return _cmd_check(
+            strict_env=bool(args.strict_env),
+            env_name=args.env_name,
+            fail_on_warnings=bool(args.fail_on_warnings),
+            as_json=bool(args.as_json),
+        )
     if args.command == "sync":
-        return _cmd_sync(check_only=bool(args.check_only), out=args.out)
+        return _cmd_sync(
+            check_only=bool(args.check_only),
+            out=args.out,
+            include_line_numbers=not bool(args.no_line_numbers),
+            semantic=bool(args.semantic),
+        )
     if args.command == "tree":
         return _cmd_tree(env_name=args.env_name, as_json=bool(args.as_json))
 

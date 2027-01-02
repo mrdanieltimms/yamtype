@@ -93,5 +93,8 @@ pythonVersion = "3.11"
 typeCheckingMode = "strict"
 include = ["src/yamtype"]
 
+[tool.ty.src]
+include = ["src/yamtype"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]

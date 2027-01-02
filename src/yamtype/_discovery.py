@@ -126,7 +126,9 @@ def _damerau_levenshtein(a: str, b: str) -> int:
 
 def _is_near_miss_yamtype_header(token: str) -> bool:
     """Return True if a non-!yamtype leading tag token looks like a typo for !yamtype."""
-    if not token.startswith("!") or token.startswith(("!yamtype", "!<")):
+    if not token.startswith("!") or token.startswith("!<"):
+        return False
+    if token == "!yamtype" or token.startswith("!yamtype("):
         return False
     match = _NEAR_MISS_STEM_RE.match(token)
     if match is None:
@@ -200,14 +202,46 @@ def _has_header_token_terminator(rest: bytes) -> bool:
     return any(b <= 0x20 or b == 0x7F or b == 0x23 for b in rest)
 
 
+def _is_exact_yamtype_header(rest: bytes) -> bool:
+    """Return True iff rest begins with exact '!yamtype' (not a stem typo like '!yamtypes')."""
+    if not rest.startswith(b"!yamtype"):
+        return False
+    if len(rest) == 8:
+        return True
+    b = rest[8]
+    # Stem continuation chars (letters, digits, '_', '-') mean a tag-name typo (e.g. '!yamtypes')
+    return not (0x41 <= b <= 0x5A or 0x61 <= b <= 0x7A or 0x30 <= b <= 0x39 or b in (0x5F, 0x2D))
+
+
+def _classify_comment_near_miss(
+    rest: bytes,
+    *,
+    line_no: int,
+    col: int,
+) -> _HeaderInspection | None:
+    """Detect commented-out '# !yamtype' / '#!yamtype' (or typo) headers."""
+    after_hash = rest[1:]
+    ws_after = len(after_hash) - len(after_hash.lstrip(b" \t"))
+    body = after_hash[ws_after:]
+    if not body.startswith(b"!"):
+        return None
+    token = _extract_header_token(body)
+    if _is_exact_yamtype_header(body) or _is_near_miss_yamtype_header(token):
+        prefix = "# " if ws_after > 0 else "#"
+        return _HeaderInspection("near_miss", tag=f"{prefix}{token}", line=line_no, col=col)
+    return None
+
+
 def _classify_header_token(rest: bytes, *, line_no: int, col: int) -> _HeaderInspection:
-    if rest.startswith(b"!yamtype"):
+    if _is_exact_yamtype_header(rest):
         return _HeaderInspection("yamtype", line=line_no, col=col)
     if not rest.startswith(b"!"):
         return _HeaderInspection("plain")
     token = _extract_header_token(rest)
     if _is_near_miss_yamtype_header(token):
         return _HeaderInspection("near_miss", tag=token, line=line_no, col=col)
+    if rest.startswith(b"!yamtype"):
+        return _HeaderInspection("yamtype", line=line_no, col=col)
     return _HeaderInspection("plain")
 
 
@@ -221,8 +255,11 @@ def _classify_prefilter_line(
 ) -> tuple[Literal["skip", "doc_start", "done"], _HeaderInspection]:
     ws = len(line) - len(line.lstrip(b" \t"))
     rest = line[ws:]
-    if not rest or rest.startswith(b"#"):
+    if not rest:
         return "skip", _HeaderInspection("plain")
+    if rest.startswith(b"#"):
+        commented = _classify_comment_near_miss(rest, line_no=line_no, col=1 + leading_ws + ws)
+        return "skip", commented if commented is not None else _HeaderInspection("plain")
     at_col_zero = leading_ws == 0 and ws == 0
     if (
         not saw_doc_start
@@ -243,8 +280,13 @@ def _classify_prefilter_line(
         after_dashes = line[3:]
         ws_after = len(after_dashes) - len(after_dashes.lstrip(b" \t"))
         doc_rest = after_dashes[ws_after:]
-        if not doc_rest or doc_rest.startswith(b"#"):
+        if not doc_rest:
             return "doc_start", _HeaderInspection("plain")
+        if doc_rest.startswith(b"#"):
+            commented = _classify_comment_near_miss(
+                doc_rest, line_no=line_no, col=1 + 3 + dashes_ws + ws_after
+            )
+            return "doc_start", commented if commented is not None else _HeaderInspection("plain")
         return "done", _classify_header_token(
             doc_rest, line_no=line_no, col=1 + 3 + dashes_ws + ws_after
         )
@@ -264,6 +306,12 @@ def _inspect_header_stream(
     leading_ws = 0
     dashes_ws = 0
     buf = b""
+    commented_near_miss: _HeaderInspection | None = None
+
+    def _finish_plain_or_comment() -> _HeaderInspection:
+        if commented_near_miss is not None:
+            return commented_near_miss
+        return _HeaderInspection("plain")
 
     while True:
         remaining = max_bytes - total_read
@@ -278,8 +326,14 @@ def _inspect_header_stream(
                     line_no=line_no,
                 )
                 if action == "done":
-                    return inspection
-            return _HeaderInspection("plain")
+                    return inspection if inspection.kind != "plain" else _finish_plain_or_comment()
+                if (
+                    action in ("skip", "doc_start")
+                    and inspection.kind == "near_miss"
+                    and commented_near_miss is None
+                ):
+                    commented_near_miss = inspection
+            return _finish_plain_or_comment()
 
         total_read += len(chunk)
         if first_chunk:
@@ -316,9 +370,13 @@ def _inspect_header_stream(
                 line_no=line_no,
             )
             if action == "done":
-                return inspection
+                return inspection if inspection.kind != "plain" else _finish_plain_or_comment()
             if action == "doc_start":
                 saw_doc_start = True
+                if inspection.kind == "near_miss" and commented_near_miss is None:
+                    commented_near_miss = inspection
+            elif inspection.kind == "near_miss" and commented_near_miss is None:
+                commented_near_miss = inspection
             line_no += 1
             leading_ws = 0
             dashes_ws = 0
@@ -331,6 +389,14 @@ def _inspect_header_stream(
                 buf = b""
                 continue
             if partial.startswith(b"#"):
+                if commented_near_miss is None and len(partial) < _MAX_HEADER_TOKEN_BYTES + 16:
+                    continue
+                if commented_near_miss is None:
+                    commented = _classify_comment_near_miss(
+                        partial, line_no=line_no, col=1 + leading_ws + ws
+                    )
+                    if commented is not None:
+                        commented_near_miss = commented
                 buf = b""
                 leading_ws = 0
                 dashes_ws = 0
@@ -349,6 +415,17 @@ def _inspect_header_stream(
                     ws_after = len(after_dashes) - len(after_dashes.lstrip(b" \t"))
                     doc_rest = after_dashes[ws_after:]
                     if doc_rest.startswith(b"#"):
+                        if (
+                            commented_near_miss is None
+                            and len(doc_rest) < _MAX_HEADER_TOKEN_BYTES + 16
+                        ):
+                            continue
+                        if commented_near_miss is None:
+                            commented = _classify_comment_near_miss(
+                                doc_rest, line_no=line_no, col=1 + 3 + dashes_ws + ws_after
+                            )
+                            if commented is not None:
+                                commented_near_miss = commented
                         saw_doc_start = True
                         buf = b""
                         dashes_ws = 0
@@ -360,20 +437,22 @@ def _inspect_header_stream(
                             buf = b"--- "
                         continue
                     doc_col = 1 + 3 + dashes_ws + ws_after
-                    if doc_rest.startswith(b"!yamtype"):
-                        return _HeaderInspection("yamtype", line=line_no, col=doc_col)
                     if doc_rest.startswith(b"!"):
+                        if len(doc_rest) > 8 and _is_exact_yamtype_header(doc_rest):
+                            return _HeaderInspection("yamtype", line=line_no, col=doc_col)
                         if _has_header_token_terminator(doc_rest):
-                            return _classify_header_token(doc_rest, line_no=line_no, col=doc_col)
+                            insp = _classify_header_token(doc_rest, line_no=line_no, col=doc_col)
+                            return insp if insp.kind != "plain" else _finish_plain_or_comment()
                         continue
-                    return _HeaderInspection("plain")
-            if partial.startswith(b"!yamtype"):
-                return _HeaderInspection("yamtype", line=line_no, col=1 + leading_ws + ws)
+                    return _finish_plain_or_comment()
             if partial.startswith(b"!"):
+                if len(partial) > 8 and _is_exact_yamtype_header(partial):
+                    return _HeaderInspection("yamtype", line=line_no, col=1 + leading_ws + ws)
                 if _has_header_token_terminator(partial):
-                    return _classify_header_token(partial, line_no=line_no, col=1 + leading_ws + ws)
+                    insp = _classify_header_token(partial, line_no=line_no, col=1 + leading_ws + ws)
+                    return insp if insp.kind != "plain" else _finish_plain_or_comment()
                 continue
-            return _HeaderInspection("plain")
+            return _finish_plain_or_comment()
 
 
 def stream_has_yamtype_header(
@@ -489,6 +568,11 @@ def _inspect_yamtype_header(
     """
     status, _ = _inspect_yamtype_header_detailed(path, resolved_root)
     return "plain" if status == "near_miss" else status
+
+
+def file_has_yamtype_header(path: Path, resolved_root: Path) -> bool:
+    """Return True if path is a contained regular YAML file starting with a !yamtype header."""
+    return _inspect_yamtype_header(path, resolved_root) == "yamtype"
 
 
 def _is_venv_dir(directory: Path) -> bool:
@@ -803,6 +887,53 @@ def discover_yamtype_files_detailed(
         near_misses=tuple(nm for _, nm in near_misses),
         skipped_subprojects=tuple(sorted(skipped_subprojects)),
     )
+
+
+def list_scanned_dirs(
+    config_root: Path,
+    *,
+    exclude: Sequence[str] = (),
+    include: Sequence[str] | None = None,
+) -> tuple[Path, ...]:
+    """Return all non-pruned directories scanned during YAML discovery under config_root."""
+    resolved_root = config_root.resolve()
+    matcher = _ExcludeMatcher(resolved_root, exclude)
+    start_dirs: list[Path] = []
+    if include is None:
+        start_dirs.append(resolved_root)
+    else:
+        for rel_entry in include:
+            if matcher.is_excluded(rel_entry):
+                continue
+            cand = resolved_root / rel_entry
+            try:
+                resolved_target = cand.resolve(strict=True)
+                st = os.stat(resolved_target)
+            except (OSError, RuntimeError, ValueError):
+                continue
+            if resolved_target.is_relative_to(resolved_root) and stat.S_ISDIR(st.st_mode):
+                start_dirs.append(resolved_target)
+
+    seen_dirs: set[Path] = set()
+    scanned: list[Path] = []
+    for start in start_dirs:
+        for dirpath, dirnames, _filenames in os.walk(start, topdown=True, followlinks=False):
+            cur_dir = Path(dirpath)
+            try:
+                rel_dir = cur_dir.relative_to(resolved_root)
+            except ValueError:
+                dirnames[:] = []
+                continue
+            rel_prefix = "" if rel_dir == Path(".") else rel_dir.as_posix() + "/"
+            dirnames[:] = [
+                d
+                for d in sorted(dirnames)
+                if _classify_subdir_prune(cur_dir, d, rel_prefix, matcher) == "keep"
+            ]
+            if cur_dir not in seen_dirs:
+                seen_dirs.add(cur_dir)
+                scanned.append(cur_dir)
+    return tuple(scanned)
 
 
 def discover_yamtype_files(
@@ -1126,7 +1257,7 @@ def resolve_active_overlays(
         elif len(matches) == 1:
             active_map[base_path] = matches[0][1]
 
-    if not active_map and not diags:
+    if not active_map and not diags and allowed_set is None:
         diags.append(_e012_missing_overlay(active_env, env_source, resolved_root))
     return active_map, diags
 

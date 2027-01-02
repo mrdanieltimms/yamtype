@@ -16,6 +16,7 @@ from ._env import (
     check_not_symlink_loop,
     dotenv_file_signature,
     has_control_or_format_char,
+    is_existing_non_dir,
     is_valid_env_var_name,
     lookup_dotenv_raw_with_sig,
 )
@@ -44,8 +45,8 @@ from ._grammar import (
 
 _DATE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
 _DATETIME_RE = re.compile(
-    r"^[0-9]{4}-[0-9]{2}-[0-9]{2}[T ](?:[01][0-9]|2[0-3]):[0-5][0-9]"
-    r"(?::[0-5][0-9](?:\.[0-9]+)?)?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])?$"
+    r"^[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt ](?:[01][0-9]|2[0-3]):[0-5][0-9]"
+    r"(?::[0-5][0-9](?:\.[0-9]+)?)?(?:[Zz]|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])?$"
 )
 _WHITESPACE_RE = re.compile(r"\s")
 
@@ -274,6 +275,11 @@ def validate_scalar_text(
                         f"Expected base-10 integer, got {display} "
                         "(YAML 1.2 integers do not allow '_' separators)"
                     )
+                if redact_var is None and ("e" in raw or "E" in raw) and FLOAT_RE.fullmatch(raw):
+                    return _fail_scalar(
+                        f"Expected base-10 integer, got {display} "
+                        "(scientific notation is only valid on '!float')"
+                    )
                 return _fail_scalar(f"Expected base-10 integer, got {display}")
             val_i = int(raw)
             shown = display if redact_var is not None else str(val_i)
@@ -329,7 +335,7 @@ def validate_scalar_text(
                     f"Invalid ISO datetime {display}: "
                     "expected YYYY-MM-DD[T ]HH:MM[:SS[.fff]][Z|±HH:MM]"
                 )
-            normalized = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+            normalized = raw[:-1] + "+00:00" if raw.endswith(("Z", "z")) else raw
             return _ScalarValidationResult(ok=True, value=dt.datetime.fromisoformat(normalized))
 
         if isinstance(spec, PathSpec):
@@ -337,6 +343,15 @@ def validate_scalar_text(
             if not raw or "\x00" in raw:
                 return _fail_scalar(
                     redacted_msg if redact_var is not None else f"Invalid path {display}"
+                )
+            if raw == "~" or raw.startswith(("~/", "~\\")):
+                return _fail_scalar(
+                    redacted_msg
+                    if redact_var is not None
+                    else (
+                        f"Path {display} starts with '~', which is not expanded "
+                        "(use a project-relative path, an absolute path, or '!env(path)')"
+                    )
                 )
             p = Path(raw)
             if not p.is_absolute():
@@ -359,9 +374,29 @@ def validate_scalar_text(
         parsed = urlsplit(raw)
         hostname = parsed.hostname
         _ = parsed.port
-        if parsed.scheme not in ("http", "https") or not parsed.netloc or not hostname:
+        allowed_schemes = "/".join(spec.schemes)
+        path_only_schemes = ("sqlite", "duckdb", "file")
+        if parsed.scheme not in spec.schemes:
+            if all(s in path_only_schemes for s in spec.schemes):
+                suffix = " and non-empty path"
+            elif all(s not in path_only_schemes for s in spec.schemes):
+                suffix = " and non-empty host"
+            else:
+                suffix = ""
+            return _fail_scalar(f"Invalid URL {display}: requires {allowed_schemes} scheme{suffix}")
+        if parsed.scheme in ("sqlite", "duckdb"):
+            if not ((parsed.netloc and hostname) or parsed.path.strip("/")):
+                return _fail_scalar(
+                    f"Invalid URL {display}: requires {allowed_schemes} scheme and non-empty path"
+                )
+        elif parsed.scheme == "file":
+            if not ((parsed.netloc and hostname) or parsed.path):
+                return _fail_scalar(
+                    f"Invalid URL {display}: requires {allowed_schemes} scheme and non-empty path"
+                )
+        elif not parsed.netloc or not hostname:
             return _fail_scalar(
-                f"Invalid URL {display}: requires http/https scheme and non-empty host"
+                f"Invalid URL {display}: requires {allowed_schemes} scheme and non-empty host"
             )
         return _ScalarValidationResult(ok=True, value=raw)
     except (ValueError, OverflowError, OSError, RuntimeError) as exc:
@@ -439,6 +474,59 @@ def current_env_fingerprint(
         raw_val = None
 
 
+def _validate_env_raw_val(
+    raw_val: str,
+    var_name: str,
+    spec: EnvSpec,
+    config_root: Path,
+) -> _ScalarValidationResult:
+    """Validate an env var's raw string value, handling empty-string semantics safely."""
+    res: _ScalarValidationResult | None = None
+    try:
+        if raw_val == "":
+            if spec.nullable and not (isinstance(spec.inner, StrSpec) and spec.inner.min_len == 0):
+                return _ScalarValidationResult(ok=True, value=None)
+            res = validate_scalar_text(
+                raw_val,
+                spec.inner,
+                config_root,
+                is_plain_yaml=None,
+                redact_var=var_name,
+            )
+            if not res.ok:
+                if spec.has_default:
+                    if isinstance(spec.inner, StrSpec):
+                        return _fail_scalar(
+                            f"Environment variable <${var_name}> is set to an empty string '', "
+                            f"overriding default={spec.default!r} "
+                            f"(unset {var_name!r} to use default, or use '!env(str(min=0))' "
+                            "to allow empty strings)"
+                        )
+                    return _fail_scalar(
+                        f"Environment variable <${var_name}> is set to an empty string '', "
+                        f"overriding default={spec.default!r} "
+                        f"(unset {var_name!r} to use default, or use '!env(...)?' "
+                        "to treat empty as None)"
+                    )
+                if isinstance(spec.inner, StrSpec) and spec.inner.min_len == 1:
+                    return _fail_scalar(
+                        f"String <${var_name}> is shorter than minimum length 1 "
+                        "(empty string '' is rejected by default; use '!env(str(min=0))' "
+                        "to allow empty strings or '!env(str)?' to treat empty as None)"
+                    )
+            return res
+        return validate_scalar_text(
+            raw_val,
+            spec.inner,
+            config_root,
+            is_plain_yaml=None,
+            redact_var=var_name,
+        )
+    finally:
+        raw_val = ""
+        res = None
+
+
 def _try_resolve_env_scalar(
     var_name: str,
     spec: EnvSpec,
@@ -452,13 +540,7 @@ def _try_resolve_env_scalar(
     try:
         raw_val = os.environ.get(var_name)
         if raw_val is not None:
-            res = validate_scalar_text(
-                raw_val,
-                spec.inner,
-                config_root,
-                is_plain_yaml=None,
-                redact_var=var_name,
-            )
+            res = _validate_env_raw_val(raw_val, var_name, spec, config_root)
             fp: tuple[object, ...] | None = ("env", _hash_env_raw(raw_val)) if res.ok else None
             return True, res, fp
 
@@ -471,13 +553,7 @@ def _try_resolve_env_scalar(
         if not found:
             return False, None, fp
         assert raw_val is not None
-        res = validate_scalar_text(
-            raw_val,
-            spec.inner,
-            config_root,
-            is_plain_yaml=None,
-            redact_var=var_name,
-        )
+        res = _validate_env_raw_val(raw_val, var_name, spec, config_root)
         return True, res, fp if res.ok else None
     finally:
         dotenv_map = raw_val = res = None
@@ -534,11 +610,21 @@ def resolve_env_with_fingerprint(
             return None, fingerprint
 
         fingerprint = None
+        dotenv_hint = ""
+        if (
+            dotenv_setting is False
+            and os.environ.get("YAMTYPE_DOTENV") is None
+            and is_existing_non_dir(config_root / ".env")
+        ):
+            dotenv_hint = (
+                " (note: '.env' exists in project root, but dotenv loading is disabled; "
+                "set YAMTYPE_DOTENV=1 or dotenv = true for local dev)"
+            )
         raise_yamtype_error(
             base_ctx.diag(
                 "E005",
-                f"Missing required environment variable '<${var_name}>'",
-                value=f"<${var_name}>",
+                f"Missing required environment variable {var_name!r}{dotenv_hint}",
+                value=var_name,
             )
         )
     finally:
@@ -664,6 +750,30 @@ def validate_yaml_node(
                         return None
                     _fail("Null value is not allowed for non-nullable tag", value=plain_val)
                     return None
+                if plain_val in ("NULL", "Null"):
+                    if spec.nullable:
+                        if isinstance(spec, StrSpec):
+                            _fail(
+                                f"Unquoted {plain_val!r} is not allowed on nullable string tag; "
+                                "use lowercase 'null' or '~' for null, or quote "
+                                f"'\"{plain_val}\"' for a literal string",
+                                value=plain_val,
+                            )
+                        else:
+                            _fail(
+                                f"Unquoted {plain_val!r} is not a valid null literal; "
+                                "use lowercase 'null' or '~' for null",
+                                value=plain_val,
+                            )
+                        return None
+                    if isinstance(spec, StrSpec):
+                        _fail(
+                            f"Unquoted {plain_val!r} is ambiguous as a YAML 1.2 null literal; "
+                            f"quote '\"{plain_val}\"' for a literal string "
+                            "(or use '!str? null' for null)",
+                            value=plain_val,
+                        )
+                        return None
             finally:
                 if redact_var is not None:
                     plain_val = None

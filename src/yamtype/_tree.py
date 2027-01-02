@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import NamedTuple, cast
 
 from ._discovery import rel_posix_under_root
-from ._grammar import EnvSpec
+from ._grammar import Diagnostic, EnvSpec
 from ._loader import EnvBindingIR, LeafIR, LoadedConfigIR, SectionIR
 from ._runtime import export_key
 
@@ -57,17 +57,21 @@ def iter_tree_entries(section: SectionIR) -> Iterator[TreeEntry]:
         key = ".".join(leaf.path)
         env_var: str | None = None
         env_default: str | None = None
-        if isinstance(leaf.spec, EnvSpec):
+        if isinstance(leaf.value, EnvBindingIR):
+            is_env = True
+            env_var = leaf.env_var or leaf.value.var_name
+            if isinstance(leaf.spec, EnvSpec) and leaf.spec.has_default:
+                env_default = leaf.spec.default
+            safe_value: object = f"<${env_var}>"
+        elif isinstance(leaf.spec, EnvSpec) and not leaf.overridden:
             is_env = True
             if leaf.env_var is not None:
                 env_var = leaf.env_var
-            elif isinstance(leaf.value, EnvBindingIR):
-                env_var = leaf.value.var_name
             else:
                 raise ValueError(f"Env leaf {key!r} is missing env_var metadata")
             if leaf.spec.has_default:
                 env_default = leaf.spec.default
-            safe_value: object = f"<${env_var}>"
+            safe_value = f"<${env_var}>"
         else:
             is_env = False
             safe_value = leaf.value
@@ -483,6 +487,25 @@ def build_tree_payload(loaded: LoadedConfigIR) -> dict[str, object]:
             }
             for entry in entries
         ],
+        "diagnostics": [],
+    }
+
+
+def build_tree_error_payload(
+    diagnostics: Sequence[Diagnostic],
+    *,
+    env_name: str | None = None,
+    root: str | None = None,
+) -> dict[str, object]:
+    """Build the stable error JSON payload for `yamtype tree --json` on exit 1 or 2."""
+    return {
+        "ok": False,
+        "root": root,
+        "env": env_name,
+        "base_files": [],
+        "overlay_files": [],
+        "entries": [],
+        "diagnostics": [d.to_dict() for d in diagnostics],
     }
 
 

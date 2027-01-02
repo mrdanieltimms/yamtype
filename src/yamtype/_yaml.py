@@ -190,9 +190,27 @@ def _make_strict_composer(
                 )
             return cast(Any, super()).compose_node(parent, index)
 
+        def _record_anchor_error(self, anchor: Any, event: Any) -> None:
+            if anchor is None:
+                return
+            mark = getattr(event, "start_mark", None)
+            line_val = getattr(mark, "line", None)
+            col_val = getattr(mark, "column", None)
+            alias_diagnostics.append(
+                Diagnostic(
+                    code="E011",
+                    message=f"YAML anchor '&{anchor}' is not supported",
+                    file=file_str,
+                    line=int(line_val) + 1 if isinstance(line_val, int) else None,
+                    col=int(col_val) + 1 if isinstance(col_val, int) else None,
+                    value=f"&{anchor}",
+                )
+            )
+
         def compose_scalar_node(self, anchor: Any) -> Any:
             self_any: Any = self
             event: Any = self_any.parser.peek_event()
+            self._record_anchor_error(anchor, event)
             ctag: object = getattr(event, "ctag", None)
             node = cast(Any, super()).compose_scalar_node(anchor)
             if ctag is not None:
@@ -207,6 +225,7 @@ def _make_strict_composer(
             self_any._yamtype_depth = depth
             try:
                 event: Any = self_any.parser.peek_event()
+                self._record_anchor_error(anchor, event)
                 ctag: object = getattr(event, "ctag", None)
                 node = super_method(anchor)
                 if ctag is not None:

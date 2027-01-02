@@ -5,7 +5,7 @@ Deployment checklists for running `yamtype` safely in containers, orchestrators,
 ## Secret & Schema Hygiene
 
 * **Masking stops on read.** Once accessed, `yp.runtime.api_key` is a normal Python `str`; pass it directly to the consumer so error trackers and notebooks don't capture it.
-* **Empty env vars fail closed.** `!env` and `!env(str)` reject `""` with `E002` instead of passing empty strings or falling back to `.env`. Use `!env(str(min=0))` only when `""` is valid.
+* **Empty env vars fail closed on non-nullable `!env`.** `!env` and `!env(str)` reject `""` with `E002` instead of passing empty strings or falling back to `.env` or `default=`. Use `!env(str(min=0))` when `""` is valid, or nullable `!env(T)?` when `""` should evaluate to `None` (useful for GitHub Actions / Docker Compose optional secrets).
 * **Keep secrets out of overlays.** Overlays (`*.<env>.yaml`) are plain YAML files tracked in Git; inject secrets via `!env(...)` from your runtime secret manager instead.
 
 ## Docker & Containers
@@ -19,8 +19,8 @@ Deployment checklists for running `yamtype` safely in containers, orchestrators,
 * **Colocate configs next to DAGs.** Tag files with `!yamtype(<name>)` (e.g. `dags/pipeline/cache.yaml` with `!yamtype(cache)` and `dags/etl/ingest.yaml` with `!yamtype(ingest)`).
 * **Ignore non-yamtype YAML.** Untagged Airflow, Helm, and CI YAML files are skipped automatically; use `exclude` in `.yamtype` or `pyproject.toml` for archive or fixture folders.
 * **Never put `.env` files in DAG buckets.** Set `YAMTYPE_DOTENV=0` on workers and inject secrets via Airflow Connections, Secrets Backends, or environment variables.
-* **Import at DAG top level, validate in tasks.** `import yamtype as yp` does zero I/O and resolves `!env` lazily, keeping scheduler parsing green; call `yp.check(strict_env=True)` inside tasks.
-* **Keep secrets out of XCom and `op_kwargs`.** `dict(yp.runtime)` resolves every `!env` entry and XCom stores plaintext in the metadata DB; read `yp.runtime.api_key` inside the task body instead.
+* **Import at DAG top level, validate in tasks.** `import yamtype as yp` does zero I/O and resolves `!env` lazily, keeping scheduler parsing green; call `yp.check(strict_env=True)` inside tasks (keyword-only `strict_env`; catch `yp.YamtypeError` to inspect `.diagnostics`).
+* **Keep secrets out of XCom and `op_kwargs`.** `yp.to_kwargs(yp.runtime)` and `dict(yp.runtime)` resolve every `!env` entry and XCom stores plaintext in the metadata DB; read `yp.runtime.api_key` inside the task body instead.
 * **Register secrets with `SecretsMasker`.** Call `airflow.utils.log.secrets_masker.mask_secret(yp.runtime.api_key)` before passing secrets to libraries that may log arguments.
 * **Pin `YAMTYPE_ROOT` on shared workers.** Set explicit `YAMTYPE_ROOT` to scope discovery; POSIX `fork()` hooks automatically reset locks and cached configs in Celery prefork and Gunicorn workers.
 

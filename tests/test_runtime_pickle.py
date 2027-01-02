@@ -114,8 +114,9 @@ secrets:
     assert "threshold" in yp.model  # type: ignore[operator]
     assert len(yp.model) == 2  # type: ignore[arg-type]
 
-    # Iteration and dict()
-    assert list(yp.priors) == [("alpha", 0.1), ("beta", 0.9)]  # type: ignore[arg-type]
+    # Iteration (keys, matching Mapping) and dict()
+    assert list(yp.priors) == ["alpha", "beta"]  # type: ignore[arg-type]
+    assert all(k in yp.priors for k in yp.priors)  # type: ignore[attr-defined]
     assert dict(yp.priors) == {"alpha": 0.1, "beta": 0.9}  # type: ignore[arg-type]
 
     # Immutability on _FrozenNode and exact dict type with copy-on-read isolation
@@ -948,7 +949,7 @@ def test_yamtype_error_pickling_and_multiprocessing_worker_error(
     with ctx.Pool(processes=1) as pool, pytest.raises(YamtypeError) as exc_info:
         pool.apply(_mp_raise_missing_secret)
     assert exc_info.value.diagnostics[0].code == "E005"
-    assert exc_info.value.diagnostics[0].value == "<$UNSET_MP_ERR_KEY>"
+    assert exc_info.value.diagnostics[0].value == "UNSET_MP_ERR_KEY"
 
 
 def test_multifile_runtime_flat_namespaced_overlay_and_pickle(
@@ -1110,20 +1111,30 @@ def test_module_dir_notebook_autocomplete_and_fallback(
     # dir(yp) lists top-level config keys + public API without resolving unset secrets
     names = dir(yp)
     assert names == sorted(
-        ["__version__", "check", "model", "priors", "reload", "secrets", "to_dict"]
+        [
+            "YamtypeError",
+            "__version__",
+            "check",
+            "model",
+            "priors",
+            "reload",
+            "secrets",
+            "to_dict",
+            "to_kwargs",
+        ]
     )
 
     # Empty dir / invalid YAML -> dir(yp) falls back gracefully instead of crashing
     empty = tmp_path / "empty"
     empty.mkdir()
     monkeypatch.setenv("YAMTYPE_ROOT", str(empty))
-    assert dir(yp) == ["__version__", "check", "reload", "to_dict"]
+    assert dir(yp) == ["YamtypeError", "__version__", "check", "reload", "to_dict", "to_kwargs"]
 
     broken = tmp_path / "broken"
     broken.mkdir()
     (broken / "config.yaml").write_text("!yamtype\nbad: 123\n", encoding="utf-8")
     monkeypatch.setenv("YAMTYPE_ROOT", str(broken))
-    assert dir(yp) == ["__version__", "check", "reload", "to_dict"]
+    assert dir(yp) == ["YamtypeError", "__version__", "check", "reload", "to_dict", "to_kwargs"]
 
 
 def test_to_dict_nested_json_serializable_and_secret_safe(
@@ -1210,17 +1221,16 @@ def test_to_dict_nested_json_serializable_and_secret_safe(
     model_dict["name"] = "mutated"
     assert yp.model.name == "resnet"  # type: ignore[attr-defined]
 
-    # Overlaid !env leaf stays masked in to_dict() even after pickle round-trip
+    # Overlaid !env leaf reflects literal value in to_dict() while genuine !env stays masked
     monkeypatch.setenv("YAMTYPE_ENV", "prod")
     prod_exported = yp.to_dict()
     assert prod_exported["secrets"] == {
-        "api_key": "<$TD_SECRET>",
+        "api_key": "OVERLAY_LITERAL_DO_NOT_LEAK",
         "unset_key": "<$TD_UNSET_SECRET>",
     }
-    assert "OVERLAY_LITERAL_DO_NOT_LEAK" not in json.dumps(prod_exported)
     unpickled_sec = pickle.loads(pickle.dumps(yp.secrets))  # type: ignore[attr-defined]
     assert yp.to_dict(unpickled_sec) == {
-        "api_key": "<$TD_SECRET>",
+        "api_key": "OVERLAY_LITERAL_DO_NOT_LEAK",
         "unset_key": "<$TD_UNSET_SECRET>",
     }
 
@@ -1433,7 +1443,7 @@ def test_reload_concurrency_and_dir_oserror_fallback(
         raise PermissionError("denied")
 
     monkeypatch.setattr(rt, "_get_root_node", _raise_perm)
-    assert dir(yp) == ["__version__", "check", "reload", "to_dict"]
+    assert dir(yp) == ["YamtypeError", "__version__", "check", "reload", "to_dict", "to_kwargs"]
 
 
 def test_reactive_env_updates_on_environ_dotenv_flag_and_dotenv_file(
@@ -2297,7 +2307,8 @@ empty_sec: {}
     }
     assert {**yp.priors, "gamma": 0.5} == {"alpha": 0.1, "beta": 0.9, "gamma": 0.5}  # type: ignore[attr-defined]
     assert dict(yp.priors) == {"alpha": 0.1, "beta": 0.9}  # type: ignore[attr-defined]
-    assert list(yp.priors) == [("alpha", 0.1), ("beta", 0.9)]  # type: ignore[attr-defined]
+    assert list(yp.priors) == ["alpha", "beta"]  # type: ignore[attr-defined]
+    assert all(k in yp.priors for k in yp.priors)  # type: ignore[attr-defined]
     merged: dict[str, float] = {}
     merged.update(yp.priors)  # type: ignore[attr-defined]
     assert merged == {"alpha": 0.1, "beta": 0.9}
@@ -2471,8 +2482,9 @@ sec:
     idx_mat["row1"]["y"] = 999
     _assert_unmodified()
 
-    # 4. Section iteration (_FrozenNode.__iter__)
-    for k, v in yp.sec:  # type: ignore[attr-defined]
+    # 4. Section iteration (_FrozenNode.__iter__ yields keys)
+    for k in yp.sec:  # type: ignore[attr-defined]
+        v = yp.sec[k]  # type: ignore[index]
         if k == "records":
             assert type(v) is list
             v[0]["a"] = 111

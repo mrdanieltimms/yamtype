@@ -296,7 +296,7 @@ scores: !dict(enum(us-east-1;eu-west-1);int(ge=0))
         "k: &k !str foo\nd: !dict(str;int;min=1)\n  ? *k\n  : 1\n  ? *k\n  : 2\n",
     )
     res_alias_keys = check_project(root_env=str(tmp_path), env_name=None)
-    assert [d.code for d in res_alias_keys.diagnostics] == ["E011", "E011"]
+    assert [d.code for d in res_alias_keys.diagnostics] == ["E011", "E011", "E011"]
 
     _write_cfg(tmp_path, 'd: !dict(str;int)\n  : 1\n  "": 2\n')
     res_blank_key = check_project(root_env=str(tmp_path), env_name=None)
@@ -663,12 +663,12 @@ zero_only: !env(str(min=0;max=0)) ZERO_ONLY
     assert yp.empty_def == ""  # type: ignore[attr-defined]
     assert yp.zero_only == ""  # type: ignore[attr-defined]
 
-    # Empty string in os.environ or .env fails E002 on bare !env, !env(str), !env(str)?,
-    # !env(str(max=10)), and !env(str;default=...)
+    # Empty string in os.environ or .env fails E002 on non-nullable !env, !env(str),
+    # !env(str(max=10)), and !env(str;default=...); nullable !env(str)? treats "" as None
+    assert yp.opt_env is None  # type: ignore[attr-defined]
     for attr, var in (
         ("bare_env", "BARE_ENV"),
         ("str_env", "STR_ENV"),
-        ("opt_env", "OPT_ENV"),
         ("max_env", "MAX_ENV"),
         ("with_def", "DEF_ENV"),
     ):
@@ -684,15 +684,14 @@ zero_only: !env(str(min=0;max=0)) ZERO_ONLY
         _ = yp.with_def  # type: ignore[attr-defined]
     assert exc_def_dotenv_empty.value.diagnostics[0].code == "E002"
     assert exc_def_dotenv_empty.value.diagnostics[0].value == "<$DEF_ENV>"
+    assert "overriding default='fallback'" in exc_def_dotenv_empty.value.diagnostics[0].message
 
-    # !env(str)? still returns None when truly unset (absent from both os.environ and .env)
+    # !env(str)? returns None when unset OR empty ("")
     (tmp_path / ".env").write_text("ZERO_ONLY=\n", encoding="utf-8")
     assert yp.opt_env is None  # type: ignore[attr-defined]
     assert yp.with_def == "fallback"  # type: ignore[attr-defined]
     monkeypatch.setenv("OPT_ENV", "")
-    with pytest.raises(YamtypeError) as exc_opt_empty:
-        _ = yp.opt_env  # type: ignore[attr-defined]
-    assert exc_opt_empty.value.diagnostics[0].code == "E002"
+    assert yp.opt_env is None  # type: ignore[attr-defined]
 
     # !env(str(min=0))? distinguishes unset (None) from empty ("")
     monkeypatch.setenv("OPT_ALLOW_EMPTY", "")
@@ -727,7 +726,7 @@ zero_only: !env(str(min=0;max=0)) ZERO_ONLY
     (tmp_path / "config.bad.yaml").write_text('e_req: ""\n', encoding="utf-8")
     res_ov_empty = check_project(root_env=str(tmp_path), env_name="bad", check_all_overlays=False)
     assert [d.code for d in res_ov_empty.diagnostics] == ["E002"]
-    assert res_ov_empty.diagnostics[0].value == "<$E_REQ>"
+    assert res_ov_empty.diagnostics[0].value == ""
 
 
 def test_project_settings_exclude_parsing_and_validation(tmp_path: Path) -> None:

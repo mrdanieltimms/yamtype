@@ -77,7 +77,8 @@ secrets:
     p_strict = json.loads(res_strict.stdout)
     assert p_strict["ok"] is False
     assert p_strict["diagnostics"][0]["code"] == "E005"
-    assert p_strict["diagnostics"][0]["value"] == "<$APP_PORT>"
+    assert p_strict["diagnostics"][0]["value"] == "APP_PORT"
+    assert "'APP_PORT'" in p_strict["diagnostics"][0]["message"]
     assert p_strict["diagnostics"][0]["line"] == 5
     assert p_strict["diagnostics"][0]["col"] >= 1
     assert p_strict["diagnostics"][0]["key"] == "secrets.port"
@@ -139,10 +140,10 @@ def test_cli_sync_out_check_and_venv_mismatch(
     res_fresh = _run_cli(["sync", "--check", "--out", str(stub_out)], cwd=proj, env=env)
     assert res_fresh.returncode == 0
 
-    # yamtype sync and sync --check ignore YAMTYPE_ENV (active, broken, or nonexistent overlay)
+    # yamtype sync and sync --check ignore YAMTYPE_ENV (valid or nonexistent env),
+    # while validating all sibling overlays so broken overlays fail with exit 1
     (proj / "config.prod.yaml").write_text("model:\n  lr: 0.99\n", encoding="utf-8")
-    (proj / "config.broken.yaml").write_text("unknown_key: !int 1\n", encoding="utf-8")
-    for env_val in ("prod", "broken", "does_not_exist"):
+    for env_val in ("prod", "does_not_exist"):
         env_with_ov = dict(env, YAMTYPE_ENV=env_val)
         res_sync_ov = _run_cli(["sync", "--out", str(stub_out)], cwd=proj, env=env_with_ov)
         assert res_sync_ov.returncode == 0, res_sync_ov.stderr
@@ -151,6 +152,10 @@ def test_cli_sync_out_check_and_venv_mismatch(
             ["sync", "--check", "--out", str(stub_out)], cwd=proj, env=env_with_ov
         )
         assert res_chk_ov.returncode == 0, res_chk_ov.stderr
+    (proj / "config.broken.yaml").write_text("unknown_key: !int 1\n", encoding="utf-8")
+    res_sync_broken = _run_cli(["sync", "--out", str(stub_out)], cwd=proj, env=env)
+    assert res_sync_broken.returncode == 1
+    assert "E010" in res_sync_broken.stderr
     (proj / "config.prod.yaml").unlink()
     (proj / "config.broken.yaml").unlink()
 
@@ -487,7 +492,7 @@ def test_cli_tree_multifile_env_masking_overlays_and_json_types(tmp_path: Path) 
     assert by_key["promos.date_keys"]["value"] == {"2027-01-01": "data/jan.csv"}
 
     # 4. --env prod applies overlays, marks *, preserves base_file/base_line,
-    #    and STILL redacts overlaid !env literal!
+    #    reflects literal-overridden !env value, while genuine !env keys stay masked
     env_other = dict(env_set, YAMTYPE_ENV="nonexistent_should_be_overridden")
     res_prod = _run_cli(["tree", "--env", "prod"], cwd=proj, env=env_other)
     assert res_prod.returncode == 0, res_prod.stderr
@@ -498,13 +503,13 @@ def test_cli_tree_multifile_env_masking_overlays_and_json_types(tmp_path: Path) 
     assert "src/forecasting/model.prod.yaml:1 *" in res_prod.stdout
     assert "src/forecasting/model.prod.yaml:2 *" in res_prod.stdout
     assert "config.prod.yaml:2 *" in res_prod.stdout
-    assert "<$PRICING_API_KEY>" in res_prod.stdout
-    assert overlay_secret not in res_prod.stdout
-    assert overlay_secret not in res_prod.stderr
+    assert "<$PRICING_API_KEY>" not in res_prod.stdout
+    assert "<$MAX_WORKERS>" in res_prod.stdout
+    assert live_secret not in res_prod.stdout
+    assert live_secret not in res_prod.stderr
 
     res_prod_json = _run_cli(["tree", "--env", "prod", "--json"], cwd=proj, env=env_other)
     assert res_prod_json.returncode == 0, res_prod_json.stderr
-    assert overlay_secret not in res_prod_json.stdout
     assert live_secret not in res_prod_json.stdout
     prod_data = json.loads(res_prod_json.stdout)
     assert prod_data["env"] == "prod"
@@ -532,14 +537,18 @@ def test_cli_tree_multifile_env_masking_overlays_and_json_types(tmp_path: Path) 
     assert prod_by_key["model.quantiles"]["file"] == "src/forecasting/model.prod.yaml"
     assert prod_by_key["model.quantiles"]["line"] == 2
     assert prod_by_key["model.quantiles"]["base_line"] == 4
-    assert prod_by_key["io.api_key"]["value"] == "<$PRICING_API_KEY>"
-    assert prod_by_key["io.api_key"]["is_env"] is True
-    assert prod_by_key["io.api_key"]["env_var"] == "PRICING_API_KEY"
+    assert prod_by_key["io.api_key"]["value"] == overlay_secret
+    assert prod_by_key["io.api_key"]["is_env"] is False
+    assert prod_by_key["io.api_key"]["env_var"] is None
+    assert prod_by_key["io.api_key"]["env_default"] is None
     assert prod_by_key["io.api_key"]["overridden"] is True
     assert prod_by_key["io.api_key"]["file"] == "config.prod.yaml"
     assert prod_by_key["io.api_key"]["line"] == 2
     assert prod_by_key["io.api_key"]["base_file"] == "config.yaml"
     assert prod_by_key["io.api_key"]["base_line"] == 12
+    # Non-overridden !env key in same section remains masked
+    assert prod_by_key["io.max_workers"]["is_env"] is True
+    assert prod_by_key["io.max_workers"]["value"] == "<$MAX_WORKERS>"
 
     # 5. YAMTYPE_ENV=prod without --env also activates prod overlay
     env_prod_var = dict(env_unset, YAMTYPE_ENV="prod")

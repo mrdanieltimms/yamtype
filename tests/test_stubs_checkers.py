@@ -217,11 +217,11 @@ empty_sec: {}
     ast.parse(stub)
 
     # Post-order: _TrainModel emitted before _Train
-    assert stub.index("class _TrainModel:") < stub.index("class _Train:")
+    assert stub.index("class _TrainModel(") < stub.index("class _Train(")
     # Deterministic numeric suffix disambiguation for a_b.c vs a.b_c
-    assert "class _ABC:" in stub
-    assert "class _ABC2:" in stub
-    assert "class _EmptySec:" in stub
+    assert "class _ABC(" in stub
+    assert "class _ABC2(" in stub
+    assert "class _EmptySec(" in stub
 
 
 def test_unsynced_venv_fails_loudly_in_all_three_checkers(tmp_path: Path) -> None:
@@ -335,11 +335,11 @@ note: str | None = yp.model.note
 workers: int = yp.model.workers
 
 total: float = 0.0
-for k, val in yp.priors:
+for k in yp.priors:
     _key: str = k
-    total += val
+    total += yp.priors[k]
 
-priors_dict: dict[str, float] = dict(yp.priors)
+priors_dict: dict[str, object] = dict(yp.to_kwargs(yp.priors))
 alpha_val: float = yp.priors["alpha"]
 count: int = len(yp.priors)
 present: bool = "alpha" in yp.priors
@@ -505,7 +505,7 @@ non_bmp_item: int = yp.café["\U00020000"]
 s: str = yp.tricky.self
 k: int = yp.tricky.key
 n: dict[str, list[int | None] | None] = yp.tricky.nested
-empty_dict: dict[str, object] = dict(yp.empty_sec)
+empty_dict: dict[str, object] = dict(yp.to_kwargs(yp.empty_sec))
 
 def use_section(cfg: "yp._Tricky") -> str:
     return cfg.self
@@ -1002,47 +1002,72 @@ def test_reload_and_to_dict_strict_type_checking(tmp_path: Path) -> None:
         "  n_estimators: !int 200\n"
         "  learning_rate: !float 0.05\n"
         "empty_sec: {}\n"
+        "tricky:\n"
+        "  self: !str ok\n"
         "dict:\n"
         "  k: !str v\n",
         encoding="utf-8",
     )
     assert sync_stubs(out=pkg_dir / "__init__.pyi", root_env=str(proj)).up_to_date
 
+    # Generated __init__.pyi itself must pass pyright-strict, mypy-strict, and ty cleanly
+    for checker, (rc, out) in _run_checkers(
+        work, venv_dir, vpy, str(pkg_dir / "__init__.pyi"), strict=True
+    ).items():
+        assert rc == 0, f"{checker} failed on generated __init__.pyi:\n{out}"
+
     (work / "api_usage.py").write_text(
         """
+import functools
 import json
-from collections.abc import KeysView
+from collections.abc import Hashable, KeysView
 import yamtype as yp
 
 yp.reload()
 full: dict[str, object] = yp.to_dict()
 sec: dict[str, object] = yp.to_dict(yp.model)
 d_val: str = yp.dict.k
+self_val: str = yp.tricky.self
+tricky_kw = yp.to_kwargs(yp.tricky)
 payload: str = json.dumps(full)
 
-def take_floats(**kwargs: float) -> float:
-    return sum(kwargs.values())
+@functools.lru_cache(maxsize=4)
+def cached_rate(cfg: "yp._Lgbm") -> float:
+    return cfg.learning_rate
+
+h_sec: Hashable = yp.lgbm
+h_val: int = hash(h_sec)
+rate_val: float = cached_rate(yp.lgbm)
+for lgbm_key in yp.lgbm:
+    _ = yp.lgbm[lgbm_key]
+
+def train_lgbm(
+    *,
+    boosting_type: str,
+    n_estimators: int,
+    learning_rate: float,
+    seed: int = 42,
+) -> float:
+    return n_estimators * learning_rate + seed + len(boosting_type)
 
 def take_objs(**kwargs: object) -> int:
     return len(kwargs)
 
-def take_mixed(**kwargs: str | int | float) -> int:
-    return len(kwargs)
-
 ks: KeysView[str] = yp.model.keys()
 lgbm_ks: KeysView[str] = yp.lgbm.keys()
-total: float = take_floats(**yp.model)
-count: int = take_objs(**yp.model)
-count_lgbm: int = take_objs(**yp.lgbm)
-count_mixed: int = take_mixed(**yp.lgbm)
-count_empty: int = take_objs(**yp.empty_sec)
-unpacked: dict[str, float] = {**yp.model}
-unpacked_lgbm: dict[str, str | int | float] = {**yp.lgbm}
-unpacked_empty: dict[str, object] = {**yp.empty_sec}
-as_dict: dict[str, float] = dict(yp.model)
-as_lgbm_dict: dict[str, str | int | float] = dict(yp.lgbm)
-updated: dict[str, float] = {}
-updated.update(yp.model)
+for k_from_keys in yp.lgbm.keys():
+    _ = yp.lgbm[k_from_keys]
+trained: float = train_lgbm(**yp.to_kwargs(yp.lgbm))
+count: int = take_objs(**yp.to_kwargs(yp.model))
+count_lgbm: int = take_objs(**yp.to_kwargs(yp.lgbm))
+count_empty: int = take_objs(**yp.to_kwargs(yp.empty_sec))
+unpacked = {**yp.to_kwargs(yp.model)}
+unpacked_lgbm = {**yp.to_kwargs(yp.lgbm)}
+unpacked_empty: dict[str, object] = {**yp.to_kwargs(yp.empty_sec)}
+as_dict = dict(yp.to_kwargs(yp.model))
+as_lgbm_dict = dict(yp.to_kwargs(yp.lgbm))
+updated: dict[str, object] = {}
+updated.update(yp.to_kwargs(yp.model))
 """,
         encoding="utf-8",
     )
@@ -1051,9 +1076,9 @@ updated.update(yp.model)
     ).items():
         assert rc == 0, f"{checker} failed on api_usage.py:\n{out}"
 
-    # Wrong value type in {**yp.model} must fail in all 3 strict checkers
+    # Wrong value type in {**yp.to_kwargs(yp.model)} must fail in all 3 strict checkers
     (work / "bad_dict_unpack.py").write_text(
-        "import yamtype as yp\nbad: dict[str, str] = {**yp.model}\n",
+        "import yamtype as yp\nbad: dict[str, str] = {**yp.to_kwargs(yp.model)}\n",
         encoding="utf-8",
     )
     for checker, (rc, out) in _run_checkers(
@@ -1061,12 +1086,128 @@ updated.update(yp.model)
     ).items():
         assert rc != 0, f"{checker} should fail on bad_dict_unpack.py:\n{out}"
 
-    # Wrong value type in f(**yp.model) must fail in pyright and ty
+    # Wrong param name/type in fn(**yp.to_kwargs(yp.lgbm)) must fail in all 3 strict checkers
     (work / "bad_kw_unpack.py").write_text(
-        "import yamtype as yp\ndef take_strs(**kwargs: str) -> None: ...\ntake_strs(**yp.model)\n",
+        "import yamtype as yp\n"
+        "def wrong(*, nonexistent: bytes) -> None: ...\n"
+        "wrong(**yp.to_kwargs(yp.lgbm))\n",
         encoding="utf-8",
     )
-    kw_results = _run_checkers(work, venv_dir, vpy, "bad_kw_unpack.py", strict=True)
-    for checker in ("pyright-strict", "ty"):
-        rc, out = kw_results[checker]
+    for checker, (rc, out) in _run_checkers(
+        work, venv_dir, vpy, "bad_kw_unpack.py", strict=True
+    ).items():
         assert rc != 0, f"{checker} should fail on bad_kw_unpack.py:\n{out}"
+
+    # String-key typo yp.lgbm["lerning_rate"] must fail in ALL 3 strict checkers
+    (work / "bad_str_key.py").write_text(
+        'import yamtype as yp\nx = yp.lgbm["lerning_rate"]\n',
+        encoding="utf-8",
+    )
+    for checker, (rc, out) in _run_checkers(
+        work, venv_dir, vpy, "bad_str_key.py", strict=True
+    ).items():
+        assert rc != 0, f"{checker} should fail on bad_str_key.py:\n{out}"
+
+    # Direct dict(yp.section) and unannotated {**yp.section} pass ALL 3 strict checkers
+    # (including heterogeneous and empty sections) via SupportsKeysAndGetItem[Literal[...], ...]
+    (work / "direct_dict_all_checkers.py").write_text(
+        "import yamtype as yp\n"
+        "d_model = dict(yp.model)\n"
+        "d_lgbm = dict(yp.lgbm)\n"
+        "d_empty = dict(yp.empty_sec)\n"
+        "u_model = {**yp.model}\n"
+        "u_lgbm = {**yp.lgbm}\n"
+        "u_empty = {**yp.empty_sec}\n",
+        encoding="utf-8",
+    )
+    for checker, (rc, out) in _run_checkers(
+        work, venv_dir, vpy, "direct_dict_all_checkers.py", strict=True
+    ).items():
+        assert rc == 0, f"{checker} failed on direct_dict_all_checkers.py:\n{out}"
+
+    # Annotated dict[str, T] = {**yp.section} passes pyright-strict and ty
+    # (mypy requires yp.to_kwargs(yp.section) for dict[str, ...] invariance)
+    (work / "direct_dict_usage.py").write_text(
+        "import yamtype as yp\n"
+        "u_model: dict[str, float] = {**yp.model}\n"
+        "u_lgbm: dict[str, str | int | float] = {**yp.lgbm}\n"
+        "u_lgbm_obj: dict[str, object] = {**yp.lgbm}\n"
+        "u_empty: dict[str, object] = {**yp.empty_sec}\n",
+        encoding="utf-8",
+    )
+    direct_dict_results = _run_checkers(work, venv_dir, vpy, "direct_dict_usage.py", strict=True)
+    for checker in ("pyright-strict", "ty"):
+        rc, out = direct_dict_results[checker]
+        assert rc == 0, f"{checker} failed on direct_dict_usage.py:\n{out}"
+
+    # Wrong value type in direct {**yp.lgbm} must fail in pyright-strict and mypy-strict
+    (work / "bad_direct_dict_unpack.py").write_text(
+        "import yamtype as yp\nbad: dict[str, str] = {**yp.lgbm}\n",
+        encoding="utf-8",
+    )
+    bad_direct_dict = _run_checkers(work, venv_dir, vpy, "bad_direct_dict_unpack.py", strict=True)
+    for checker in ("pyright-strict", "mypy-strict"):
+        rc, out = bad_direct_dict[checker]
+        assert rc != 0, f"{checker} should fail on bad_direct_dict_unpack.py:\n{out}"
+
+    # Wrong target via direct **yp.lgbm must fail in mypy --strict (no silent bypass)
+    (work / "bad_direct_starstar.py").write_text(
+        "import yamtype as yp\ndef wrong(*, nonexistent: bytes) -> None: ...\nwrong(**yp.lgbm)\n",
+        encoding="utf-8",
+    )
+    direct_results = _run_checkers(work, venv_dir, vpy, "bad_direct_starstar.py", strict=True)
+    rc_mypy, out_mypy = direct_results["mypy-strict"]
+    assert rc_mypy != 0, f"mypy-strict should fail on bad_direct_starstar.py:\n{out_mypy}"
+
+    # Wrong param type via direct **yp.lgbm fails pyright-strict and mypy-strict
+    (work / "bad_direct_starstar_type.py").write_text(
+        "import yamtype as yp\ndef wrong(*, learning_rate: bytes) -> None: ...\nwrong(**yp.lgbm)\n",
+        encoding="utf-8",
+    )
+    for checker in ("pyright-strict", "mypy-strict"):
+        rc, out = _run_checkers(work, venv_dir, vpy, "bad_direct_starstar_type.py", strict=True)[
+            checker
+        ]
+        assert rc != 0, f"{checker} should fail on bad_direct_starstar_type.py:\n{out}"
+
+    # Empty section direct **yp.empty_sec must fail in pyright-strict and mypy-strict
+    (work / "bad_empty_starstar.py").write_text(
+        "import yamtype as yp\n"
+        "def wrong(*, nonexistent: bytes) -> None: ...\n"
+        "wrong(**yp.empty_sec)\n",
+        encoding="utf-8",
+    )
+    empty_star = _run_checkers(work, venv_dir, vpy, "bad_empty_starstar.py", strict=True)
+    for checker in ("pyright-strict", "mypy-strict"):
+        rc, out = empty_star[checker]
+        assert rc != 0, f"{checker} should fail on bad_empty_starstar.py:\n{out}"
+
+    # Public YamtypeError and typed .diagnostics pass all 3 strict checkers
+    (work / "err_usage.py").write_text(
+        """
+import yamtype as yp
+from yamtype import YamtypeError
+
+def run_check() -> tuple[str, int | None, str]:
+    try:
+        yp.check(strict_env=False)
+    except YamtypeError as exc:
+        val_err: ValueError = exc
+        _ = val_err
+        d = exc.diagnostics[0]
+        return (d.code, d.line, d.format_human())
+    return ("OK", None, "")
+
+def run_check_attr() -> str:
+    try:
+        yp.check(strict_env=False)
+    except yp.YamtypeError as exc2:
+        return exc2.diagnostics[0].code
+    return "OK"
+""",
+        encoding="utf-8",
+    )
+    for checker, (rc, out) in _run_checkers(
+        work, venv_dir, vpy, "err_usage.py", strict=True
+    ).items():
+        assert rc == 0, f"{checker} failed on err_usage.py:\n{out}"

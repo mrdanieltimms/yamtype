@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import difflib
 import os
 import sys
 import threading
@@ -39,6 +40,7 @@ class _CacheEntry(NamedTuple):
     root_path: Path
     node: _FrozenNode
     watched_files: tuple[tuple[Path, _FileStatSig | None], ...] = ()
+    watched_dirs: tuple[tuple[Path, tuple[tuple[str, str], ...] | None], ...] = ()
 
 
 _lock: threading.Lock = threading.Lock()
@@ -51,10 +53,12 @@ _ipython_hook_shells: weakref.WeakSet[object] = weakref.WeakSet()
 _ipython_hook_unweakref_shells: list[object] = []
 
 _PUBLIC_MODULE_NAMES: tuple[str, ...] = (
+    "YamtypeError",
     "__version__",
     "check",
     "reload",
     "to_dict",
+    "to_kwargs",
 )
 
 
@@ -269,7 +273,7 @@ def _values_equal(lv: object, rv: object) -> bool:
 
 
 class _FrozenNode:
-    """Immutable, iterable, picklable section node supporting dict(node) and **node unpacking."""
+    """Immutable, iterable, hashable, picklable section node supporting dict() and ** unpacking."""
 
     __slots__ = ("_data", "_env_vars", "_path")
 
@@ -293,7 +297,9 @@ class _FrozenNode:
             return _materialize_value(data[name])
         path: str = object.__getattribute__(self, "_path")
         section_label = f"section '{path}'" if path else "root config"
-        raise AttributeError(f"yamtype {section_label} has no attribute {name!r}")
+        matches = difflib.get_close_matches(name, list(data.keys()), n=1, cutoff=0.6)
+        hint = f" (did you mean {matches[0]!r}?)" if matches else ""
+        raise AttributeError(f"yamtype {section_label} has no attribute {name!r}{hint}")
 
     def __setattr__(self, name: str, value: object) -> NoReturn:
         raise AttributeError("yamtype config nodes are immutable")
@@ -301,10 +307,9 @@ class _FrozenNode:
     def __delattr__(self, name: str) -> NoReturn:
         raise AttributeError("yamtype config nodes are immutable")
 
-    def __iter__(self) -> Iterator[tuple[str, object]]:
+    def __iter__(self) -> Iterator[str]:
         data: dict[str, object] = object.__getattribute__(self, "_data")
-        for k, v in data.items():
-            yield k, _materialize_value(v)
+        return iter(data)
 
     def __len__(self) -> int:
         data: dict[str, object] = object.__getattribute__(self, "_data")
@@ -339,6 +344,13 @@ class _FrozenNode:
         if left.keys() != right.keys():
             return False
         return all(_values_equal(lv, right[k]) for k, lv in left.items())
+
+    def __hash__(self) -> int:
+        # Hash only the structural key set so `a == b => hash(a) == hash(b)` holds
+        # even when one node stores an _EnvCell and another stores a matching literal
+        # (e.g. via overlay) without resolving _EnvCell or leaking env values.
+        data: dict[str, object] = object.__getattribute__(self, "_data")
+        return hash(frozenset(data.keys()))
 
     def __reduce__(
         self,
@@ -456,8 +468,94 @@ def _collect_watched_files(
     return tuple(watched)
 
 
+def _snapshot_dir_entries(directory: Path) -> tuple[tuple[str, str], ...] | None:
+    """Return sorted (entry_key, stat_sig) pairs for YAML files and non-pruned subdirs."""
+    from ._discovery import DEFAULT_PRUNED_DIRS
+
+    entries: list[tuple[str, str]] = []
+    try:
+        with os.scandir(directory) as it:
+            for item in it:
+                name = item.name
+                if name.endswith((".yaml", ".yml")):
+                    try:
+                        st = item.stat(follow_symlinks=False)
+                        sig = f"{st.st_ino}:{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}"
+                    except OSError:
+                        sig = ""
+                    entries.append((f"f:{name}", sig))
+                elif not name.startswith(".") and name not in DEFAULT_PRUNED_DIRS:
+                    try:
+                        if item.is_dir(follow_symlinks=False):
+                            entries.append((f"d:{name}", ""))
+                    except OSError:
+                        continue
+    except OSError:
+        return None
+    entries.sort()
+    return tuple(entries)
+
+
+def _collect_watched_dirs(
+    root_path: Path,
+) -> tuple[tuple[Path, tuple[tuple[str, str], ...] | None], ...]:
+    """Snapshot scanned directories under root_path so Jupyter detects newly created YAML files."""
+    from ._discovery import list_scanned_dirs
+    from ._env import ProjectSettings, load_project_settings
+
+    resolved_root = root_path.resolve()
+    try:
+        settings = load_project_settings(resolved_root)
+    except YamtypeError:
+        settings = ProjectSettings()
+
+    scanned = list_scanned_dirs(
+        resolved_root,
+        exclude=settings.exclude,
+        include=settings.include,
+    )
+    return tuple((d, _snapshot_dir_entries(d)) for d in scanned)
+
+
+def _dir_entries_changed(
+    directory: Path,
+    prev_entries: tuple[tuple[str, str], ...] | None,
+    resolved_root: Path,
+) -> bool:
+    cur_entries = _snapshot_dir_entries(directory)
+    if cur_entries == prev_entries:
+        return False
+    if cur_entries is None or prev_entries is None:
+        return True
+    prev_map = dict(prev_entries)
+    cur_map = dict(cur_entries)
+    if prev_map.keys() != cur_map.keys():
+        return True
+    # Only stat signatures changed on existing YAML files (already-loaded files are checked via
+    # watched_files); reload only if a plain YAML file gained a !yamtype header so editing an
+    # inactive overlay or unrelated plain YAML remains a no-op.
+    from ._discovery import file_has_yamtype_header
+
+    for key, cur_sig in cur_map.items():
+        if (
+            prev_map[key] != cur_sig
+            and key.startswith("f:")
+            and file_has_yamtype_header(directory / key[2:], resolved_root)
+        ):
+            return True
+    return False
+
+
 def _entry_files_changed(entry: _CacheEntry) -> bool:
-    return any(_stat_watched_file(path) != prev_sig for path, prev_sig in entry.watched_files)
+    if any(_stat_watched_file(path) != prev_sig for path, prev_sig in entry.watched_files):
+        return True
+    if not entry.watched_dirs:
+        return False
+    resolved_root = entry.root_path.resolve()
+    return any(
+        _dir_entries_changed(d, prev_entries, resolved_root)
+        for d, prev_entries in entry.watched_dirs
+    )
 
 
 def _ipython_pre_run_cell(
@@ -564,7 +662,13 @@ def _store_locked(
         if track_files
         else ()
     )
-    _CACHE[cache_key] = _CacheEntry(root_path=root_path, node=node, watched_files=watched)
+    watched_dirs = _collect_watched_dirs(root_path) if track_files else ()
+    _CACHE[cache_key] = _CacheEntry(
+        root_path=root_path,
+        node=node,
+        watched_files=watched,
+        watched_dirs=watched_dirs,
+    )
     _RESOLVED_ROOTS[cache_key[0]] = root_path
     return node
 
@@ -631,7 +735,9 @@ def get_top_level(name: str) -> object:
     data: dict[str, object] = object.__getattribute__(root, "_data")
     if name in data:
         return _materialize_value(data[name])
-    raise AttributeError(f"module 'yamtype' has no attribute {name!r}")
+    matches = difflib.get_close_matches(name, list(data.keys()), n=1, cutoff=0.6)
+    hint = f" (did you mean {matches[0]!r}?)" if matches else ""
+    raise AttributeError(f"module 'yamtype' has no attribute {name!r}{hint}")
 
 
 def get_module_dir() -> list[str]:
@@ -720,6 +826,25 @@ def to_dict(section: object = None) -> dict[str, object]:
         f"to_dict() expects a yamtype config section, config dict, or None, "
         f"got {type(section).__name__}"
     )
+
+
+def to_kwargs(section: object) -> dict[str, object]:
+    """Shallowly convert a yamtype section into a dict for typed **kwargs unpacking."""
+    if isinstance(section, _FrozenNode):
+        data: dict[str, object] = object.__getattribute__(section, "_data")
+        out: dict[str, object] = {}
+        val: object = None
+        try:
+            for k, v in data.items():
+                val = _materialize_value(v)
+                out[k] = val
+            val = None
+            return out
+        except BaseException:
+            out.clear()
+            val = None
+            raise
+    raise TypeError(f"to_kwargs() expects a yamtype config section, got {type(section).__name__}")
 
 
 def check(*, strict_env: bool = True, _stacklevel: int = 2) -> None:

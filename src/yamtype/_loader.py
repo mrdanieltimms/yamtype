@@ -44,6 +44,7 @@ from ._discovery import (
 from ._env import (
     EMPTY_ENV_MAP,
     ProjectSettings,
+    detect_shadowed_pyproject_warning,
     load_dotenv_map,
     load_project_settings,
     parse_dotenv_env_flag,
@@ -171,9 +172,11 @@ class _ParsedBaseFile(NamedTuple):
 
 
 _RESERVED_TOP_LEVEL_API: Mapping[str, str] = {
+    "YamtypeError": "yamtype.YamtypeError",
     "check": "yamtype.check()",
     "reload": "yamtype.reload()",
     "to_dict": "yamtype.to_dict()",
+    "to_kwargs": "yamtype.to_kwargs()",
 }
 
 
@@ -779,7 +782,7 @@ def _merge_overlay_section(
                 in_overlay=True,
                 diagnostics=diagnostics,
                 check_self_tag=False,
-                redact_var=base_entry.env_var,
+                redact_var=None,
             )
             overrides[key] = base_entry._replace(
                 value=validated,
@@ -787,6 +790,7 @@ def _merge_overlay_section(
                 source_file=overlay_rel_file,
                 source_line=k_line,
                 overridden=True,
+                env_var=None,
             )
 
     merged_entries = tuple(overrides.get(entry.name, entry) for entry in base.entries)
@@ -987,16 +991,7 @@ def _apply_overlay_file(
     overlay_rel_file = rel_posix_under_root(overlay_path, config_root)
 
     if root_node is None:
-        if not diagnostics:
-            diagnostics.append(
-                Diagnostic(
-                    code="E006",
-                    message="Overlay document root must be a YAML mapping, got empty document",
-                    file=file_str,
-                    line=1,
-                    col=1,
-                )
-            )
+        # Empty or comment-only overlay files are treated cleanly as empty mappings ({})
         return base, diagnostics
 
     if id(root_node) in explicit_tags:
@@ -1332,7 +1327,7 @@ def check_project(
             for cand_rel, _, _ in ov_items:
                 overlay_rel_set.add(cand_rel)
 
-    near_miss_warnings = tuple(
+    near_miss_warnings = [
         Diagnostic(
             code="W001",
             message=(
@@ -1346,7 +1341,11 @@ def check_project(
         )
         for nm in near_misses
         if nm.rel_path not in overlay_rel_set
-    )
+    ]
+    shadow_warn = detect_shadowed_pyproject_warning(config_root)
+    if shadow_warn is not None:
+        near_miss_warnings.append(shadow_warn)
+    all_warnings = tuple(near_miss_warnings)
 
     missing_dotenv: str | None = None
     try:
@@ -1365,7 +1364,7 @@ def check_project(
         diagnostics=tuple(diagnostics),
         dotenv_setting=settings.dotenv,
         active_root=active_root,
-        warnings=near_miss_warnings,
+        warnings=all_warnings,
         active_env=active_env,
         skipped_subprojects=skipped_subprojects,
         missing_dotenv=missing_dotenv,

@@ -64,7 +64,7 @@ class Diagnostic(NamedTuple):
         }
 
 
-class YamtypeError(Exception):
+class YamtypeError(ValueError):
     """Raised when configuration loading, validation, or env resolution fails."""
 
     def __init__(self, diagnostics: tuple[Diagnostic, ...] | Diagnostic) -> None:
@@ -132,7 +132,11 @@ class PathSpec(NamedTuple):
     nullable: bool = False
 
 
+_URL_SCHEME_RE = re.compile(r"^[a-z][a-z0-9+.-]*$")
+
+
 class UrlSpec(NamedTuple):
+    schemes: tuple[str, ...] = ("http", "https")
     nullable: bool = False
 
 
@@ -203,6 +207,7 @@ def _parse_expr(
     allow_containers: bool,
     allow_nullable: bool,
     depth: int,
+    container_context: str = "",
 ) -> tuple[TagSpec, int]:
     if depth > MAX_TAG_DEPTH:
         raise TagParseError(f"Tag nesting depth exceeds maximum of {MAX_TAG_DEPTH}")
@@ -214,7 +219,7 @@ def _parse_expr(
 
     args: tuple[str, ...] | None = None
     if pos < len(text) and text[pos] == "(":
-        args, pos = _extract_args(text, pos, base_depth=depth)
+        args, pos = _extract_args(text, pos, base_depth=depth, tag_name=name)
 
     nullable = False
     if pos < len(text) and text[pos] == "?":
@@ -230,11 +235,18 @@ def _parse_expr(
         allow_env=allow_env,
         allow_containers=allow_containers,
         depth=depth,
+        container_context=container_context,
     )
     return spec, pos
 
 
-def _extract_args(text: str, open_pos: int, *, base_depth: int = 0) -> tuple[tuple[str, ...], int]:
+def _extract_args(
+    text: str,
+    open_pos: int,
+    *,
+    base_depth: int = 0,
+    tag_name: str = "",
+) -> tuple[tuple[str, ...], int]:
     """Extract semicolon-separated top-level arguments inside balanced parentheses."""
     assert text[open_pos] == "("
     depth = 0
@@ -242,6 +254,12 @@ def _extract_args(text: str, open_pos: int, *, base_depth: int = 0) -> tuple[tup
     start = open_pos + 1
     i = open_pos + 1
     n = len(text)
+    bound_hint = (
+        f" (hint: use named bounds like '!{tag_name}(ge=0)' or '!{tag_name}(le=1)' "
+        "for one-sided limits)"
+        if tag_name in ("int", "float")
+        else ""
+    )
 
     while i < n:
         ch = text[i]
@@ -255,14 +273,14 @@ def _extract_args(text: str, open_pos: int, *, base_depth: int = 0) -> tuple[tup
                 if not part:
                     if not args:
                         raise TagParseError(f"Empty parameter list '()' in {text!r}")
-                    raise TagParseError(f"Empty trailing parameter in {text!r}")
+                    raise TagParseError(f"Empty trailing parameter in {text!r}{bound_hint}")
                 args.append(part)
                 return tuple(args), i + 1
             depth -= 1
         elif ch == ";" and depth == 0:
             part = text[start:i]
             if not part:
-                raise TagParseError(f"Empty parameter before ';' in {text!r}")
+                raise TagParseError(f"Empty parameter before ';' in {text!r}{bound_hint}")
             args.append(part)
             start = i + 1
         i += 1
@@ -280,6 +298,7 @@ def _build_spec(
     allow_env: bool,
     allow_containers: bool,
     depth: int,
+    container_context: str = "",
 ) -> TagSpec:
     if name == "str":
         min_len, max_len = _parse_min_max(name, args)
@@ -312,16 +331,29 @@ def _build_spec(
         return _parse_path(args, nullable=nullable)
 
     if name == "url":
-        _forbid_args(name, args)
-        return UrlSpec(nullable=nullable)
+        return _parse_url(args, nullable=nullable)
 
     if name == "list":
         if not allow_containers:
+            if container_context == "env":
+                raise TagParseError(
+                    "!env(...) supports scalar inner types only "
+                    "(str, int, float, bool, enum, url, path, date, datetime), not 'list'"
+                )
+            if container_context == "dict_key":
+                raise TagParseError("Dict key type must be a scalar type, not 'list'")
             raise TagParseError("Nested container type 'list' is not allowed here")
         return _parse_list(args, nullable=nullable, depth=depth)
 
     if name == "dict":
         if not allow_containers:
+            if container_context == "env":
+                raise TagParseError(
+                    "!env(...) supports scalar inner types only "
+                    "(str, int, float, bool, enum, url, path, date, datetime), not 'dict'"
+                )
+            if container_context == "dict_key":
+                raise TagParseError("Dict key type must be a scalar type, not 'dict'")
             raise TagParseError("Nested container type 'dict' is not allowed here")
         return _parse_dict(args, nullable=nullable, depth=depth)
 
@@ -527,12 +559,31 @@ def _parse_path(args: tuple[str, ...] | None, *, nullable: bool) -> PathSpec:
     )
 
 
+def _parse_url(args: tuple[str, ...] | None, *, nullable: bool) -> UrlSpec:
+    if args is None:
+        return UrlSpec(schemes=("http", "https"), nullable=nullable)
+    seen: set[str] = set()
+    schemes: list[str] = []
+    for tok in args:
+        if not _URL_SCHEME_RE.fullmatch(tok):
+            raise TagParseError(
+                f"Invalid URL scheme {tok!r} on '!url': "
+                "expected lowercase RFC 3986 scheme name (e.g. 'https', 's3', 'postgresql')"
+            )
+        if tok in seen:
+            raise TagParseError(f"Duplicate URL scheme {tok!r} on '!url'")
+        seen.add(tok)
+        schemes.append(tok)
+    return UrlSpec(schemes=tuple(schemes), nullable=nullable)
+
+
 def _parse_subexpr(
     raw: str,
     *,
     allow_containers: bool,
     allow_nullable: bool,
     depth: int,
+    container_context: str = "",
 ) -> TagSpec:
     spec, end = _parse_expr(
         raw,
@@ -541,6 +592,7 @@ def _parse_subexpr(
         allow_containers=allow_containers,
         allow_nullable=allow_nullable,
         depth=depth + 1,
+        container_context=container_context,
     )
     if end != len(raw):
         raise TagParseError(f"Unexpected trailing characters {raw[end:]!r} in sub-type {raw!r}")
@@ -558,7 +610,13 @@ def _parse_list(args: tuple[str, ...] | None, *, nullable: bool, depth: int) -> 
 def _parse_dict(args: tuple[str, ...] | None, *, nullable: bool, depth: int) -> DictSpec:
     if args is None or len(args) < 2:
         raise TagParseError("Tag '!dict' requires key and value types: '!dict(K;V)'")
-    key_spec = _parse_subexpr(args[0], allow_containers=False, allow_nullable=False, depth=depth)
+    key_spec = _parse_subexpr(
+        args[0],
+        allow_containers=False,
+        allow_nullable=False,
+        depth=depth,
+        container_context="dict_key",
+    )
     assert not isinstance(key_spec, (ListSpec, DictSpec, EnvSpec))
     val_spec = _parse_subexpr(args[1], allow_containers=True, allow_nullable=True, depth=depth)
     min_len, max_len = _parse_min_max("dict", args[2:] if len(args) > 2 else None)
@@ -616,7 +674,13 @@ def _parse_env(args: tuple[str, ...] | None, *, nullable: bool, depth: int) -> E
         else:
             if inner is not None:
                 raise TagParseError("Duplicate inner type on '!env'")
-            parsed = _parse_subexpr(arg, allow_containers=False, allow_nullable=False, depth=depth)
+            parsed = _parse_subexpr(
+                arg,
+                allow_containers=False,
+                allow_nullable=False,
+                depth=depth,
+                container_context="env",
+            )
             assert not isinstance(parsed, (ListSpec, DictSpec, EnvSpec))
             inner = parsed
 

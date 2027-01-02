@@ -68,8 +68,13 @@ class _RedactedEnvMap(Mapping[str, str]):
 EMPTY_ENV_MAP: _RedactedEnvMap = _RedactedEnvMap({})
 
 
-def _raise_e006(message: str, *, file: str | None = None) -> NoReturn:
-    raise_yamtype_error(Diagnostic(code="E006", message=message, file=file))
+def _raise_e006(
+    message: str,
+    *,
+    file: str | None = None,
+    line: int | None = None,
+) -> NoReturn:
+    raise_yamtype_error(Diagnostic(code="E006", message=message, file=file, line=line))
 
 
 def has_control_or_format_char(text: str) -> bool:
@@ -224,8 +229,8 @@ def safe_read_file_bytes(
         raw = None
 
 
-def _parse_dotenv_internal(text: str) -> tuple[dict[str, str] | None, str | None]:
-    """Parse .env text without raising; returns (mapping, None) or (None, redacted_error)."""
+def _parse_dotenv_internal(text: str) -> tuple[dict[str, str] | None, str | None, int | None]:
+    """Parse .env text without raising; returns (mapping, None, None) or (None, error, line)."""
     try:
         result: dict[str, str] = {}
         cleaned: str | None = None
@@ -277,12 +282,17 @@ def _parse_dotenv_internal(text: str) -> tuple[dict[str, str] | None, str | None
             key = cleaned[i:eq].strip(" \t") if eq != -1 else ""
             if not key:
                 result.clear()
-                return None, f"Malformed .env syntax on line {entry_line}: expected KEY=VALUE"
+                return (
+                    None,
+                    f"Malformed .env syntax on line {entry_line}: expected KEY=VALUE",
+                    entry_line,
+                )
             if not is_valid_env_var_name(key) or key.startswith("#"):
                 result.clear()
                 return (
                     None,
                     f"Malformed .env syntax on line {entry_line}: invalid variable name before '='",
+                    entry_line,
                 )
 
             val_start = eq + 1
@@ -302,6 +312,7 @@ def _parse_dotenv_internal(text: str) -> tuple[dict[str, str] | None, str | None
                     None,
                     f"Malformed .env syntax on line {entry_line}: "
                     "ambiguous '#' after '= '; quote the value, or remove the comment",
+                    entry_line,
                 )
             if first_ch in ('"', "'"):
                 quote = first_ch
@@ -341,6 +352,7 @@ def _parse_dotenv_internal(text: str) -> tuple[dict[str, str] | None, str | None
                         None,
                         f"Malformed .env syntax: unclosed {quote} quote starting on line "
                         f"{entry_line}",
+                        entry_line,
                     )
 
                 close_eol = cleaned.find("\n", j + 1)
@@ -357,6 +369,7 @@ def _parse_dotenv_internal(text: str) -> tuple[dict[str, str] | None, str | None
                             None,
                             f"Malformed .env syntax on line {line_no}: "
                             "unexpected characters after closing quote",
+                            line_no,
                         )
 
                 result[key] = parsed_val
@@ -374,7 +387,7 @@ def _parse_dotenv_internal(text: str) -> tuple[dict[str, str] | None, str | None
             i = eol + 1 if eol < n else n
             line_no += 1
 
-        return result, None
+        return result, None, None
     except BaseException:
         partial = locals().get("result")
         if isinstance(partial, dict):
@@ -651,6 +664,28 @@ def _parse_settings_from_toml(path: Path, config_root: Path, *, nested: bool) ->
     )
 
 
+def detect_shadowed_pyproject_warning(config_root: Path) -> Diagnostic | None:
+    """Warn (W002) if both .yamtype and [tool.yamtype] in pyproject.toml exist."""
+    yamtype_rc = config_root / ".yamtype"
+    pyproject = config_root / "pyproject.toml"
+    if not (is_existing_non_dir(yamtype_rc) and is_existing_non_dir(pyproject)):
+        return None
+    raw_data, err_msg = _read_and_parse_toml(pyproject, config_root)
+    if err_msg is not None or raw_data is None:
+        return None
+    tool = raw_data.get("tool")
+    if isinstance(tool, Mapping) and "yamtype" in cast(Mapping[str, object], tool):
+        return Diagnostic(
+            code="W002",
+            message=(
+                "Both '.yamtype' and '[tool.yamtype]' in 'pyproject.toml' exist; "
+                "'.yamtype' takes precedence and '[tool.yamtype]' is ignored"
+            ),
+            file=str(pyproject),
+        )
+    return None
+
+
 def load_project_settings(config_root: Path) -> ProjectSettings:
     """Read optional settings from <root>/.yamtype (TOML) if present, else [tool.yamtype].
 
@@ -698,7 +733,7 @@ def resolve_dotenv_path(config_root: Path, dotenv_setting: bool | str) -> Path |
 def _read_and_parse_dotenv(
     dotenv_path: Path,
     config_root: Path,
-) -> tuple[_RedactedEnvMap | None, str | None]:
+) -> tuple[_RedactedEnvMap | None, str | None, int | None]:
     raw_bytes: bytes | None = None
     text: str | None = None
     parsed: dict[str, str] | None = None
@@ -709,19 +744,19 @@ def _read_and_parse_dotenv(
             label=".env file",
         )
         if read_err is not None or raw_bytes is None:
-            return None, read_err or "Failed to read .env file"
+            return None, read_err or "Failed to read .env file", None
         text = raw_bytes.decode("utf-8-sig")
         raw_bytes = None
-        parsed, parse_err = _parse_dotenv_internal(text)
+        parsed, parse_err, err_line = _parse_dotenv_internal(text)
         text = None
         if parse_err is not None or parsed is None:
-            return None, parse_err or "Malformed .env syntax"
+            return None, parse_err or "Malformed .env syntax", err_line
         env_map = _RedactedEnvMap(parsed)
         parsed.clear()
         parsed = None
-        return env_map, None
+        return env_map, None, None
     except UnicodeDecodeError:
-        return None, "Failed to read .env file as UTF-8"
+        return None, "Failed to read .env file as UTF-8", None
     finally:
         raw_bytes = text = None
         if parsed is not None:
@@ -734,9 +769,13 @@ def load_dotenv_map(config_root: Path, dotenv_setting: bool | str) -> Mapping[st
     dotenv_path = resolve_dotenv_path(config_root, dotenv_setting)
     if dotenv_path is None or not os.path.lexists(dotenv_path):
         return EMPTY_ENV_MAP
-    env_map, err_msg = _read_and_parse_dotenv(dotenv_path, config_root)
+    env_map, err_msg, err_line = _read_and_parse_dotenv(dotenv_path, config_root)
     if err_msg is not None or env_map is None:
-        _raise_e006(err_msg or "Failed to read .env file", file=str(dotenv_path))
+        _raise_e006(
+            err_msg or "Failed to read .env file",
+            file=str(dotenv_path),
+            line=err_line,
+        )
     return env_map
 
 
@@ -817,9 +856,13 @@ def lookup_dotenv_raw_with_sig(
         if not os.path.lexists(dotenv_path):
             return False, None, ("fallback", raw_flag, ("missing", str(dotenv_path)))
 
-        env_file_map, err_msg = _read_and_parse_dotenv(dotenv_path, config_root)
+        env_file_map, err_msg, err_line = _read_and_parse_dotenv(dotenv_path, config_root)
         if err_msg is not None or env_file_map is None:
-            _raise_e006(err_msg or "Failed to read .env file", file=str(dotenv_path))
+            _raise_e006(
+                err_msg or "Failed to read .env file",
+                file=str(dotenv_path),
+                line=err_line,
+            )
 
         sig_after = _stat_dotenv_path(dotenv_path)
         fp = (

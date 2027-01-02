@@ -27,7 +27,7 @@ We aim to acknowledge reports within 72 hours and coordinate a fix and disclosur
 
 ### Guarantees
 
-* **Read-only YAML composition & resource caps:** Parses YAML via `ruamel.yaml` in `YAML(typ="base", pure=True).compose()` mode—never constructs arbitrary Python objects, rejects aliases (`*`) and merge keys (`<<`), caps config/settings/`.env` reads at `10 MiB`, and caps YAML/tag nesting depth at `64`.
+* **Read-only YAML composition & resource caps:** Parses YAML via `ruamel.yaml` in `YAML(typ="base", pure=True).compose()` mode—never constructs arbitrary Python objects, rejects anchors (`&`), aliases (`*`), and merge keys (`<<`), caps config/settings/`.env` reads at `10 MiB`, and caps YAML/tag nesting depth at `64`.
 * **Config file containment:** All files read by `yamtype` (`!yamtype` YAML, sibling overlays, `.yamtype`, `pyproject.toml`, and `.env`) must resolve inside `config_root` as regular files (`O_NOFOLLOW`/`O_NONBLOCK` + `fstat`), supporting Kubernetes `..data` symlinks while rejecting escaping symlinks, FIFOs/devices, and oversized files.
 * **Read-only runtime, zero network I/O:** Importing and reading config performs zero network calls and zero filesystem writes. Only the `yamtype sync` CLI writes files (`__init__.pyi`, atomic write with mode `0o644`, refusing mismatched `VIRTUAL_ENV`).
 * **Opt-in `.env` loading:** Disabled by default (`dotenv = false`), never mutates `os.environ`, and can be force-disabled via `YAMTYPE_DOTENV=0`. Malformed `.env` errors (`E006`) cite line numbers only, never file contents.
@@ -35,8 +35,8 @@ We aim to acknowledge reports within 72 hours and coordinate a fix and disclosur
 
 ### Explicit Boundaries & Non-Goals
 
-* **Resolved values & unpacking:** Accessing `yp.runtime.api_key`, `yp.runtime["api_key"]`, `dict(yp.runtime)`, `**yp.runtime`, or iterating a section resolves `!env` bindings into normal Python values. Pass secrets directly to consumers; use `yp.to_dict()` for secret-safe exports.
-* **`!env` defaults are not secrets:** `default=` values live in YAML and are never masked (shown in `yamtype tree` and `E002`).
+* **Resolved values & unpacking:** Accessing `yp.runtime.api_key`, `yp.runtime["api_key"]`, `yp.to_kwargs(yp.runtime)`, `dict(yp.runtime)`, or `**yp.runtime` resolves `!env` bindings into normal Python values. Pass secrets directly to consumers; use `yp.to_dict()` for secret-safe exports.
+* **`!env` defaults and literal overlay overrides are not secrets:** `default=` values and plain YAML overlay literals live in Git and are not masked—`default=` appears in the tag column of `yamtype tree` (truncated if long; the value column shows `<$VAR_NAME>`), in full under `"env_default"` in `yamtype tree --json`, and in `E002` errors on invalid defaults; literal overlay overrides over `!env` keys replace the binding and display their literal value directly.
 * **Process memory:** Resolved `!env` values are cached in memory on `_EnvCell` until the source changes or `yp.reload()`, and Python `str` objects cannot be zeroed in RAM. `yamtype` does not protect against memory inspection, core dumps, or hostile local code.
-* **Leaf values & IPC:** File containment applies only to files read by `yamtype`—`!path` leaf values are not restricted to `config_root`, and `!url` validates `http`/`https` syntax only (not an SSRF filter). `pickle` support is for trusted IPC (`multiprocessing`); never unpickle untrusted data.
+* **Leaf values & IPC:** File containment applies only to files read by `yamtype`—`!path` leaf values are not restricted to `config_root` (though leading `~` is rejected rather than expanded), and `!url` validates scheme/host syntax only (not an SSRF filter). `pickle` support is for trusted IPC (`multiprocessing`); never unpickle untrusted data.
 * **Root pinning:** When `YAMTYPE_ROOT` is unset, discovery walks upward from `cwd` for `.yamtype` or `pyproject.toml`. Always set `YAMTYPE_ROOT` explicitly in production and shared environments.
