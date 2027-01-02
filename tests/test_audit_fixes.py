@@ -350,9 +350,9 @@ def test_p0_6_sync_validates_overlays_and_check_handles_yamtype_env_consistently
     assert cli_main(["check", "--strict-env"]) == 1
     assert "E002" in capsys.readouterr().err
 
-    # Explicit `--env prod --strict-env` scopes to prod and labels banner `(env: prod)`
+    # Explicit `--env prod --strict-env` scopes to prod and labels banner with `env: prod`
     assert cli_main(["check", "--env", "prod", "--strict-env"]) == 0
-    assert "(env: prod)" in capsys.readouterr().out
+    assert "env: prod" in capsys.readouterr().out
 
     # Broken sibling overlay fails `yamtype sync` with exit 1
     _write(tmp_path / "config.staging.yaml", "router:\n  typo_key: 1\n")
@@ -482,7 +482,7 @@ def test_p1_4_w001_commented_and_yamtypes_and_fail_on_warnings(
     _ = capsys.readouterr()
 
     assert cli_main(["check", "--fail-on-warnings"]) == 1
-    assert "FAIL: 3 warnings treated as error" in capsys.readouterr().err
+    assert "error: 3 warnings treated as error" in capsys.readouterr().err
 
     assert cli_main(["check", "--fail-on-warnings", "--json"]) == 1
     payload = json.loads(capsys.readouterr().out)
@@ -776,6 +776,58 @@ def test_p2_8_actionable_error_hints_and_difflib_runtime_typos(
         _ = yp.router.temperture  # type: ignore[attr-defined]
     with pytest.raises(AttributeError, match=r"did you mean 'router'\?"):
         _ = yp.routre  # type: ignore[attr-defined]
+
+    # Nested descendant hints when a section prefix is omitted (root & nested sections)
+    _write(
+        tmp_path / "config.yaml",
+        "!yamtype\n"
+        "data:\n"
+        "  number: !int 1\n"
+        "model:\n"
+        "  optimizer:\n"
+        "    lr: !float 0.01\n"
+        "train:\n"
+        "  batch_size: !int 32\n"
+        "eval:\n"
+        "  batch_size: !int 64\n"
+        "a:\n"
+        "  shared: !int 1\n"
+        "b:\n"
+        "  shared: !int 2\n"
+        "c:\n"
+        "  shared: !int 3\n"
+        "d:\n"
+        "  shared: !int 4\n"
+        "secrets:\n"
+        "  api_key: !env(str) UNSET_HINT_SECRET\n",
+    )
+    monkeypatch.delenv("UNSET_HINT_SECRET", raising=False)
+    yp.reload()
+
+    with pytest.raises(AttributeError, match=r"did you mean 'yp\.data\.number'\?"):
+        _ = yp.number  # type: ignore[attr-defined]
+    with pytest.raises(AttributeError, match=r"did you mean 'yp\.model\.optimizer'\?"):
+        _ = yp.optimizer  # type: ignore[attr-defined]
+    with pytest.raises(AttributeError, match=r"did you mean 'yp\.model\.optimizer\.lr'\?"):
+        _ = yp.model.lr  # type: ignore[attr-defined]
+    with pytest.raises(
+        AttributeError, match=r"did you mean 'yp\.train\.batch_size' or 'yp\.eval\.batch_size'\?"
+    ):
+        _ = yp.batch_size  # type: ignore[attr-defined]
+    with pytest.raises(
+        AttributeError,
+        match=r"did you mean 'yp\.a\.shared', 'yp\.b\.shared', 'yp\.c\.shared', \.\.\.\?",
+    ):
+        _ = yp.shared  # type: ignore[attr-defined]
+    # High-confidence typo of a nested key also suggests the nested path
+    with pytest.raises(AttributeError, match=r"did you mean 'yp\.data\.number'\?"):
+        _ = yp.numbr  # type: ignore[attr-defined]
+    # Hinting an unset !env leaf never triggers env resolution (no YamtypeError)
+    with pytest.raises(AttributeError, match=r"did you mean 'yp\.secrets\.api_key'\?"):
+        _ = yp.api_key  # type: ignore[attr-defined]
+    # Unrelated attribute emits no spurious hint
+    with pytest.raises(AttributeError, match=r"^module 'yamtype' has no attribute 'zzzz_nope'$"):
+        _ = yp.zzzz_nope  # type: ignore[attr-defined]
 
 
 # ---------------------------------------------------------------------------

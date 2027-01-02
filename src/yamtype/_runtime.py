@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from ._validator import NodeContext
 
 _CACHE_MISS: object = object()
+_MAX_NESTED_HINTS = 3
 
 
 class _FileStatSig(NamedTuple):
@@ -272,6 +273,65 @@ def _values_equal(lv: object, rv: object) -> bool:
     return bool(lv == rv)
 
 
+def _collect_nested_paths(
+    node: _FrozenNode,
+    prefix: str,
+) -> list[tuple[str, str]]:
+    """Collect (key_name, full_access_path) for descendants strictly below node in BFS order."""
+    results: list[tuple[str, str]] = []
+    queue: list[tuple[_FrozenNode, str]] = []
+    top_data: dict[str, object] = object.__getattribute__(node, "_data")
+    for k, v in top_data.items():
+        if isinstance(v, _FrozenNode):
+            queue.append((v, f"{prefix}.{k}"))
+
+    idx = 0
+    while idx < len(queue):
+        cur, cur_prefix = queue[idx]
+        idx += 1
+        cur_data: dict[str, object] = object.__getattribute__(cur, "_data")
+        for k, v in cur_data.items():
+            full = f"{cur_prefix}.{k}"
+            results.append((k, full))
+            if isinstance(v, _FrozenNode):
+                queue.append((v, full))
+    return results
+
+
+def _format_hint_choices(paths: Sequence[str]) -> str:
+    if len(paths) == 1:
+        return f" (did you mean {paths[0]!r}?)"
+    if len(paths) == 2:
+        return f" (did you mean {paths[0]!r} or {paths[1]!r}?)"
+    if len(paths) == _MAX_NESTED_HINTS:
+        return f" (did you mean {paths[0]!r}, {paths[1]!r}, or {paths[2]!r}?)"
+    shown = ", ".join(repr(p) for p in paths[:_MAX_NESTED_HINTS])
+    return f" (did you mean {shown}, ...?)"
+
+
+def _missing_attr_hint(node: _FrozenNode, name: str, *, prefix: str) -> str:
+    """Build a '(did you mean ...?)' hint for a missing attribute on root or a section."""
+    nested = _collect_nested_paths(node, prefix)
+    exact_nested = [full for key, full in nested if key == name]
+    if exact_nested:
+        return _format_hint_choices(exact_nested)
+
+    data: dict[str, object] = object.__getattribute__(node, "_data")
+    local_matches = difflib.get_close_matches(name, list(data.keys()), n=1, cutoff=0.6)
+    if local_matches:
+        return f" (did you mean {local_matches[0]!r}?)"
+
+    if nested:
+        unique_nested_keys = list(dict.fromkeys(key for key, _ in nested))
+        nested_matches = difflib.get_close_matches(name, unique_nested_keys, n=1, cutoff=0.8)
+        if nested_matches:
+            matched_key = nested_matches[0]
+            matched_paths = [full for key, full in nested if key == matched_key]
+            return _format_hint_choices(matched_paths)
+
+    return ""
+
+
 class _FrozenNode:
     """Immutable, iterable, hashable, picklable section node supporting dict() and ** unpacking."""
 
@@ -297,8 +357,8 @@ class _FrozenNode:
             return _materialize_value(data[name])
         path: str = object.__getattribute__(self, "_path")
         section_label = f"section '{path}'" if path else "root config"
-        matches = difflib.get_close_matches(name, list(data.keys()), n=1, cutoff=0.6)
-        hint = f" (did you mean {matches[0]!r}?)" if matches else ""
+        prefix = f"yp.{path}" if path else "yp"
+        hint = _missing_attr_hint(self, name, prefix=prefix)
         raise AttributeError(f"yamtype {section_label} has no attribute {name!r}{hint}")
 
     def __setattr__(self, name: str, value: object) -> NoReturn:
@@ -735,8 +795,7 @@ def get_top_level(name: str) -> object:
     data: dict[str, object] = object.__getattribute__(root, "_data")
     if name in data:
         return _materialize_value(data[name])
-    matches = difflib.get_close_matches(name, list(data.keys()), n=1, cutoff=0.6)
-    hint = f" (did you mean {matches[0]!r}?)" if matches else ""
+    hint = _missing_attr_hint(root, name, prefix="yp")
     raise AttributeError(f"module 'yamtype' has no attribute {name!r}{hint}")
 
 

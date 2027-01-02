@@ -62,7 +62,7 @@ secrets:
     # Without --strict-env, missing APP_PORT is allowed
     res_ok = _run_cli(["check"], cwd=tmp_path, env=env)
     assert res_ok.returncode == 0
-    assert "OK:" in res_ok.stdout
+    assert "Checked config.yaml" in res_ok.stdout
 
     # --json output on success
     res_json_ok = _run_cli(["check", "--json"], cwd=tmp_path, env=env)
@@ -222,7 +222,7 @@ def test_cli_main_in_process_branches(
 
     # 0, 1, and 2 overlays human + json messages
     assert main(["check"]) == 0
-    assert "config.yaml valid" in capsys.readouterr().out
+    assert "Checked config.yaml" in capsys.readouterr().out
     assert main(["check", "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["ok"] is True
 
@@ -259,7 +259,9 @@ def test_cli_main_in_process_branches(
     assert main(["sync", "--check", "--out", str(out_stub)]) == 1
     assert "E007" in capsys.readouterr().err
     assert main(["sync", "--out", str(out_stub)]) == 0
-    assert "Synced stub" in capsys.readouterr().out
+    assert "Synced 1 key" in capsys.readouterr().out
+    assert main(["sync", "--out", str(out_stub)]) == 0
+    assert "already up to date" in capsys.readouterr().out
     assert main(["sync", "--check", "--out", str(out_stub)]) == 0
     assert "up to date" in capsys.readouterr().out
 
@@ -294,7 +296,7 @@ def test_cli_multifile_check_json_collisions_and_sync(tmp_path: Path) -> None:
 
     res_ok = _run_cli(["check"], cwd=proj, env=env)
     assert res_ok.returncode == 0
-    assert "OK: 2 files (+ 1 overlay) valid" in res_ok.stdout
+    assert "Checked 2 files (+ 1 overlay, 2 keys)" in res_ok.stdout
 
     res_json = _run_cli(["check", "--json"], cwd=proj, env=env)
     assert res_json.returncode == 0
@@ -403,7 +405,7 @@ def test_cli_tree_multifile_env_masking_overlays_and_json_types(tmp_path: Path) 
     # 1. Base human output with unset env vars
     res_base = _run_cli(["tree"], cwd=proj, env=env_unset)
     assert res_base.returncode == 0, res_base.stderr
-    assert res_base.stdout.startswith("yamtype tree (root: ., env: base, files: 3)\n\n")
+    assert res_base.stdout.startswith("env: base · 3 files · 22 keys\n\n")
     assert "yp.app.market" in res_base.stdout
     assert '"NO"' in res_base.stdout
     assert "2027-01-01" in res_base.stdout
@@ -421,9 +423,15 @@ def test_cli_tree_multifile_env_masking_overlays_and_json_types(tmp_path: Path) 
     assert "…)" in res_base.stdout
     assert "…)?" in res_base.stdout
     assert "…" in res_base.stdout
-    # Multiline strings never break single-line row layout
-    non_empty_rows = [ln for ln in res_base.stdout.splitlines()[2:] if ln.strip()]
-    assert all(ln.startswith("yp.") for ln in non_empty_rows)
+    # Multiline strings never break single-line table row layout
+    table_lines = res_base.stdout.splitlines()[2:]
+    assert table_lines[0].startswith("┌") and table_lines[0].endswith("┐")
+    assert table_lines[1].startswith("│ key") and "│ source" in table_lines[1]
+    assert table_lines[2].startswith("├") and table_lines[2].endswith("┤")
+    assert table_lines[-1].startswith("└") and table_lines[-1].endswith("┘")
+    data_rows = table_lines[3:-1]
+    assert data_rows
+    assert all(ln.startswith("│ yp.") and ln.endswith("│") for ln in data_rows)
 
     # 2. Live secret set in os.environ NEVER leaks in human or --json output
     live_secret = "LIVE_PROD_SECRET_CANARY_XYZ_777"
@@ -496,9 +504,8 @@ def test_cli_tree_multifile_env_masking_overlays_and_json_types(tmp_path: Path) 
     env_other = dict(env_set, YAMTYPE_ENV="nonexistent_should_be_overridden")
     res_prod = _run_cli(["tree", "--env", "prod"], cwd=proj, env=env_other)
     assert res_prod.returncode == 0, res_prod.stderr
-    assert res_prod.stdout.startswith(
-        "yamtype tree (root: ., env: prod, files: 3 base + 3 overlays)"
-    )
+    assert res_prod.stdout.startswith("env: prod · 3 base + 3 overlays · 22 keys\n\n")
+    assert "* overridden by prod overlay" in res_prod.stdout
     assert "0.85" in res_prod.stdout
     assert "src/forecasting/model.prod.yaml:1 *" in res_prod.stdout
     assert "src/forecasting/model.prod.yaml:2 *" in res_prod.stdout
@@ -561,9 +568,7 @@ def test_cli_tree_multifile_env_masking_overlays_and_json_types(tmp_path: Path) 
     (proj / "src" / "pricing" / "promos.prod.yaml").unlink()
     res_sub = _run_cli(["tree", "--env", "prod"], cwd=proj / "src", env=env_unset)
     assert res_sub.returncode == 0, res_sub.stderr
-    assert res_sub.stdout.startswith(
-        "yamtype tree (root: .., env: prod, files: 3 base + 1 overlay)"
-    )
+    assert res_sub.stdout.startswith("root: .. · env: prod · 3 base + 1 overlay · 22 keys")
 
     # 7. --env nonexistent and --env "" exit 1 with E012 (both human and --json)
     for bad_env in ("nonexistent", ""):
@@ -602,7 +607,7 @@ def test_cli_tree_edge_cases_errors_empty_and_in_process(
     monkeypatch.setenv("YAMTYPE_ROOT", str(proj))
     monkeypatch.chdir(proj)
     assert main(["tree"]) == 0
-    assert capsys.readouterr().out.strip() == "yamtype tree (root: ., env: base, files: 1)"
+    assert capsys.readouterr().out.strip() == "env: base · 1 file · 0 keys"
     assert main(["tree", "--json"]) == 0
     empty_payload = json.loads(capsys.readouterr().out)
     assert empty_payload["ok"] is True
@@ -686,7 +691,7 @@ def test_tree_formatting_edge_cases_collections_escaping_and_root_display(tmp_pa
 
     # Human rendering from parent dir ("nested/proj") and unrelated dir (abs POSIX path)
     human_parent = format_tree_human(loaded, cwd=tmp_path)
-    assert human_parent.startswith("yamtype tree (root: nested/proj, env: base, files: 1)")
+    assert human_parent.startswith("root: nested/proj · env: base · 1 file · 9 keys")
     assert "[]" in human_parent
     assert "{}" in human_parent
     assert "[[4 items], [4 items]]" in human_parent
@@ -701,7 +706,7 @@ def test_tree_formatting_edge_cases_collections_escaping_and_root_display(tmp_pa
     unrelated = tmp_path / "elsewhere"
     unrelated.mkdir()
     human_unrelated = format_tree_human(loaded, cwd=unrelated)
-    assert f"(root: {proj.resolve().as_posix()}, env: base, files: 1)" in human_unrelated
+    assert f"root: {proj.resolve().as_posix()} · env: base · 1 file · 9 keys" in human_unrelated
 
     # JSON output never truncates and serializes all key types cleanly
     payload = json.loads(format_tree_json(loaded))
@@ -764,9 +769,11 @@ def test_tree_control_chars_singular_collections_and_ascii_stdout(tmp_path: Path
     assert "{1 entry}" in res_utf8.stdout
     assert "[1 item]" in res_utf8.stdout
     assert '["short", …]' in res_utf8.stdout
-    rows = [ln for ln in res_utf8.stdout.splitlines()[2:] if ln.strip()]
+    table_lines = res_utf8.stdout.splitlines()[2:]
+    assert table_lines[0].startswith("┌") and table_lines[-1].endswith("┘")
+    rows = table_lines[3:-1]
     assert len(rows) == 9
-    assert all(ln.startswith("yp.") for ln in rows)
+    assert all(ln.startswith("│ yp.") and ln.endswith("│") for ln in rows)
 
     # Non-UTF-8 (ASCII) stdout gracefully falls back from '…' to '...' without UnicodeEncodeError
     env_ascii = dict(env, PYTHONIOENCODING="ascii")
@@ -830,8 +837,15 @@ def test_tree_non_ascii_on_ascii_and_cp1252_stdout_and_e012_env_source(tmp_path:
     assert '"S\\u00f8ren"' in res_ascii.stdout
     assert "config.z\\u00fcrich.yaml:1 *" in res_ascii.stdout
 
-    # Verify columns stay aligned after ASCII escaping
-    ascii_rows = [ln for ln in res_ascii.stdout.splitlines()[2:] if ln.strip()]
+    # Verify columns & ASCII table borders stay aligned after ASCII escaping
+    ascii_lines = res_ascii.stdout.splitlines()[2:]
+    assert ascii_lines[-1] == "* overridden by z\\u00fcrich overlay"
+    ascii_table = ascii_lines[:-1]
+    assert ascii_table[0].startswith("+") and ascii_table[0].endswith("+")
+    assert ascii_table[2].startswith("+-") and ascii_table[2].endswith("+")
+    assert ascii_table[-1].startswith("+") and ascii_table[-1].endswith("+")
+    assert len({len(ln) for ln in ascii_table}) == 1
+    ascii_rows = ascii_table[3:-1]
     loc_starts = {ln.index("config.") if "config." in ln else ln.index("src/") for ln in ascii_rows}
     assert len(loc_starts) == 1
 
@@ -1097,8 +1111,8 @@ def test_cli_check_reports_skipped_monorepo_subprojects(tmp_path: Path) -> None:
     (mono / "config.yaml").write_text("!yamtype\napp_name: !str mono\n", encoding="utf-8")
     res_ok = _run_cli(["check"], cwd=mono, env=env)
     assert res_ok.returncode == 0
-    assert "OK: config.yaml valid" in res_ok.stdout
-    assert "Note: skipped sub-project(s)" in res_ok.stdout
+    assert "Checked config.yaml" in res_ok.stdout
+    assert "note: skipped sub-project(s)" in res_ok.stdout
     assert "packages/billing" in res_ok.stdout
     assert "services/pricing" in res_ok.stdout
     assert "worktrees/feat" not in res_ok.stdout
@@ -1115,7 +1129,7 @@ def test_cli_check_reports_skipped_monorepo_subprojects(tmp_path: Path) -> None:
     )
     res_inc = _run_cli(["check"], cwd=mono, env=env)
     assert res_inc.returncode == 0
-    assert "Note: skipped sub-project(s)" not in res_inc.stdout
+    assert "note: skipped sub-project(s)" not in res_inc.stdout
     res_inc_json = _run_cli(["check", "--json"], cwd=mono, env=env)
     assert json.loads(res_inc_json.stdout)["skipped_subprojects"] == []
 
@@ -1143,11 +1157,11 @@ def test_cli_check_missing_dotenv_note_and_zero_runtime_warnings(
     env.pop("YAMTYPE_DOTENV", None)
     env.pop("NOTE_API_KEY", None)
 
-    # 1. `yamtype check` succeeds with exit 0 and emits a CLI-only Note (NOT a W001 warning)
+    # 1. `yamtype check` succeeds with exit 0 and emits a CLI-only note (NOT a W001 warning)
     res_ok = _run_cli(["check"], cwd=proj, env=env)
     assert res_ok.returncode == 0
-    assert "OK: config.yaml valid" in res_ok.stdout
-    assert "Note: configured dotenv file '.env.lcoal' not found" in res_ok.stdout
+    assert "Checked config.yaml" in res_ok.stdout
+    assert "note: configured dotenv file '.env.lcoal' not found" in res_ok.stdout
     assert res_ok.stderr == ""
 
     res_json = _run_cli(["check", "--json"], cwd=proj, env=env)
@@ -1157,11 +1171,11 @@ def test_cli_check_missing_dotenv_note_and_zero_runtime_warnings(
     assert payload["warnings"] == []
     assert payload["missing_dotenv"] == ".env.lcoal"
 
-    # 2. `yamtype check --strict-env` failure with E005 surfaces the Note on stderr and in JSON
+    # 2. `yamtype check --strict-env` failure with E005 surfaces the note on stderr and in JSON
     res_strict = _run_cli(["check", "--strict-env"], cwd=proj, env=env)
     assert res_strict.returncode == 1
     assert "[E005]" in res_strict.stderr
-    assert "Note: configured dotenv file '.env.lcoal' not found" in res_strict.stderr
+    assert "note: configured dotenv file '.env.lcoal' not found" in res_strict.stderr
 
     res_strict_json = _run_cli(["check", "--strict-env", "--json"], cwd=proj, env=env)
     assert res_strict_json.returncode == 1
@@ -1170,8 +1184,8 @@ def test_cli_check_missing_dotenv_note_and_zero_runtime_warnings(
     assert [d["code"] for d in strict_payload["diagnostics"]] == ["E005"]
     assert strict_payload["missing_dotenv"] == ".env.lcoal"
 
-    # 2b. Unrelated YAML errors (E001, E014) suppress human missing-dotenv Note noise on stderr,
-    #     while --json still reports missing_dotenv accurately and E001+E005 still prints the Note
+    # 2b. Unrelated YAML errors (E001, E014) suppress human missing-dotenv note noise on stderr,
+    #     while --json still reports missing_dotenv accurately and E001+E005 still prints the note
     (proj / "config.yaml").write_text(
         "!yamtype\nbad_untagged: 123\nsecrets:\n  api_key: !env(str) NOTE_API_KEY\n",
         encoding="utf-8",
@@ -1179,7 +1193,7 @@ def test_cli_check_missing_dotenv_note_and_zero_runtime_warnings(
     res_e001 = _run_cli(["check"], cwd=proj, env=env)
     assert res_e001.returncode == 1
     assert "[E001]" in res_e001.stderr
-    assert "Note: configured dotenv file" not in res_e001.stderr
+    assert "note: configured dotenv file" not in res_e001.stderr
     e001_payload = json.loads(_run_cli(["check", "--json"], cwd=proj, env=env).stdout)
     assert [d["code"] for d in e001_payload["diagnostics"]] == ["E001"]
     assert e001_payload["missing_dotenv"] == ".env.lcoal"
@@ -1188,7 +1202,7 @@ def test_cli_check_missing_dotenv_note_and_zero_runtime_warnings(
     assert res_e001_and_e005.returncode == 1
     assert "[E001]" in res_e001_and_e005.stderr
     assert "[E005]" in res_e001_and_e005.stderr
-    assert "Note: configured dotenv file '.env.lcoal' not found" in res_e001_and_e005.stderr
+    assert "note: configured dotenv file '.env.lcoal' not found" in res_e001_and_e005.stderr
 
     (proj / "config.yaml").write_text(
         "!yamtype\nsecrets:\n  api_key: !env(str) NOTE_API_KEY\n",
@@ -1202,18 +1216,18 @@ def test_cli_check_missing_dotenv_note_and_zero_runtime_warnings(
     res_e014 = _run_cli(["check"], cwd=proj, env=env)
     assert res_e014.returncode == 1
     assert "[E014]" in res_e014.stderr
-    assert "Note: configured dotenv file" not in res_e014.stderr
+    assert "note: configured dotenv file" not in res_e014.stderr
     (proj / "config.prdo.yaml").unlink()
     (proj / "pyproject.toml").write_text(
         '[tool.yamtype]\ndotenv = ".env.lcoal"\n',
         encoding="utf-8",
     )
 
-    # 3. YAMTYPE_DOTENV=0 silences the Note completely (and keeps missing_dotenv: null on failures)
+    # 3. YAMTYPE_DOTENV=0 silences the note completely (and keeps missing_dotenv: null on failures)
     env_off = dict(env, YAMTYPE_DOTENV="0")
     res_off = _run_cli(["check"], cwd=proj, env=env_off)
     assert res_off.returncode == 0
-    assert "Note:" not in res_off.stdout
+    assert "note:" not in res_off.stdout
     assert res_off.stderr == ""
     assert (
         json.loads(_run_cli(["check", "--json"], cwd=proj, env=env_off).stdout)["missing_dotenv"]
@@ -1236,21 +1250,21 @@ def test_cli_check_missing_dotenv_note_and_zero_runtime_warnings(
         yp.check(strict_env=False)
         yp.check(strict_env=True)
 
-    # 5. Once the file exists, Note disappears
+    # 5. Once the file exists, note disappears
     (proj / ".env.lcoal").write_text("NOTE_API_KEY=local-secret\n", encoding="utf-8")
     res_present = _run_cli(["check"], cwd=proj, env=env)
     assert res_present.returncode == 0
-    assert "Note:" not in res_present.stdout
+    assert "note:" not in res_present.stdout
     assert (
         json.loads(_run_cli(["check", "--json"], cwd=proj, env=env).stdout)["missing_dotenv"]
         is None
     )
 
-    # 6. dotenv = false (default) produces no Note; YAMTYPE_DOTENV=1 with missing .env notes '.env'
+    # 6. dotenv = false (default) produces no note; YAMTYPE_DOTENV=1 with missing .env notes '.env'
     (proj / "pyproject.toml").write_text("[tool.yamtype]\ndotenv = false\n", encoding="utf-8")
     res_default = _run_cli(["check"], cwd=proj, env=env)
     assert res_default.returncode == 0
-    assert "Note:" not in res_default.stdout
+    assert "note:" not in res_default.stdout
     assert (
         json.loads(_run_cli(["check", "--json"], cwd=proj, env=env).stdout)["missing_dotenv"]
         is None
@@ -1259,7 +1273,7 @@ def test_cli_check_missing_dotenv_note_and_zero_runtime_warnings(
     env_on = dict(env, YAMTYPE_DOTENV="1")
     res_on = _run_cli(["check"], cwd=proj, env=env_on)
     assert res_on.returncode == 0
-    assert "Note: configured dotenv file '.env' not found" in res_on.stdout
+    assert "note: configured dotenv file '.env' not found" in res_on.stdout
     assert (
         json.loads(_run_cli(["check", "--json"], cwd=proj, env=env_on).stdout)["missing_dotenv"]
         == ".env"
@@ -1303,3 +1317,76 @@ def test_cli_check_missing_dotenv_note_and_zero_runtime_warnings(
     res_tree_err = _run_cli(["tree", "--json"], cwd=proj, env=env)
     assert res_tree_err.returncode == 1
     assert "missing_dotenv" not in json.loads(res_tree_err.stdout)
+
+
+def test_cli_astral_styling_colors_snippets_and_dotenv_safety(tmp_path: Path) -> None:
+    proj = tmp_path / "styled_proj"
+    proj.mkdir()
+    (proj / "config.yaml").write_text(
+        "!yamtype\ndata:\n  threshold: !float(0.0;1.0) 0.5\n  secret: !env(str) MY_SECRET\n",
+        encoding="utf-8",
+    )
+    (proj / "config.prod.yaml").write_text("data:\n  threshold: 0.9\n", encoding="utf-8")
+    stub_out = proj / "stubs" / "__init__.pyi"
+
+    env_base = dict(os.environ, YAMTYPE_ROOT=str(proj))
+    env_base.pop("YAMTYPE_ENV", None)
+    env_base.pop("NO_COLOR", None)
+    env_base.pop("FORCE_COLOR", None)
+    env_base.pop("CLICOLOR_FORCE", None)
+
+    # 1. Piped non-TTY emits zero ANSI escapes; FORCE_COLOR=1 enables ANSI; NO_COLOR=1 overrides
+    res_plain = _run_cli(["tree", "--env", "prod"], cwd=proj, env=env_base)
+    assert res_plain.returncode == 0
+    assert "\x1b[" not in res_plain.stdout
+    assert "* overridden by prod overlay" in res_plain.stdout
+
+    env_color = dict(env_base, FORCE_COLOR="1")
+    res_color = _run_cli(["tree", "--env", "prod"], cwd=proj, env=env_color)
+    assert res_color.returncode == 0
+    assert "\x1b[" in res_color.stdout
+    assert "overridden by prod overlay" in res_color.stdout
+
+    env_no_color = dict(env_color, NO_COLOR="1")
+    res_no_color = _run_cli(["tree", "--env", "prod"], cwd=proj, env=env_no_color)
+    assert res_no_color.returncode == 0
+    assert "\x1b[" not in res_no_color.stdout
+
+    # 2. `yamtype sync` prints Synced first time, then Stub already up to date with relative path
+    res_sync1 = _run_cli(["sync", "--out", str(stub_out)], cwd=proj, env=env_base)
+    assert res_sync1.returncode == 0
+    assert "Synced 2 keys (1 file + 1 overlay)" in res_sync1.stdout
+    assert "stubs/__init__.pyi" in res_sync1.stdout
+
+    res_sync2 = _run_cli(["sync", "--out", str(stub_out)], cwd=proj, env=env_base)
+    assert res_sync2.returncode == 0
+    assert "Stub already up to date (2 keys, 1 file + 1 overlay)" in res_sync2.stdout
+
+    # 3. Ruff-style diagnostic snippet renders source line, caret, hint, and error count
+    (proj / "config.yaml").write_text(
+        "!yamtype\ndata:\n  threshold: 0.5\n",
+        encoding="utf-8",
+    )
+    res_err = _run_cli(["check"], cwd=proj, env=env_base)
+    assert res_err.returncode == 1
+    assert "error[E001]:" in res_err.stderr
+    assert "--> config.yaml:3:" in res_err.stderr
+    assert "3 |   threshold: 0.5" in res_err.stderr
+    assert "^" in res_err.stderr
+    assert "hint:" in res_err.stderr
+    assert "Found 1 error." in res_err.stderr
+
+    # 4. Malformed .env file NEVER leaks .env contents in CLI diagnostic snippets
+    (proj / "config.yaml").write_text(
+        "!yamtype\ndata:\n  secret: !env(str) MY_SECRET\n",
+        encoding="utf-8",
+    )
+    (proj / "config.prod.yaml").unlink()
+    (proj / ".yamtype").write_text("dotenv = true\n", encoding="utf-8")
+    canary = "SUPER_SECRET_DOTENV_CANARY_999"
+    (proj / ".env").write_text(f"MALFORMED LINE {canary}\n", encoding="utf-8")
+    res_dotenv = _run_cli(["check", "--strict-env"], cwd=proj, env=env_base)
+    assert res_dotenv.returncode == 1
+    assert "error[E006]:" in res_dotenv.stderr
+    assert canary not in res_dotenv.stderr
+    assert canary not in res_dotenv.stdout

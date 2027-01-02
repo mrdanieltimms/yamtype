@@ -10,6 +10,12 @@
 
 [**Quickstart**](#quickstart) | [**Tags**](#tags) | [**Overlays**](#overlays) | [**Python API**](#python-api) | [**CLI**](#cli) | [**Production & Security**](#production--security) | [**Coding Agents**](#coding-agents)
 
+---
+
+# Yamtype
+---
+
+
 **Your YAML file is the schema.**
 
 Put types and limits directly in your YAML. Import your config in Python with full autocomplete, static type checking, and runtime validation.

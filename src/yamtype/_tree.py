@@ -13,6 +13,7 @@ from ._discovery import rel_posix_under_root
 from ._grammar import Diagnostic, EnvSpec
 from ._loader import EnvBindingIR, LeafIR, LoadedConfigIR, SectionIR
 from ._runtime import export_key
+from ._style import Styler
 
 _MAX_TAG_LEN = 32
 _MAX_STR_LEN = 28
@@ -26,6 +27,55 @@ _CONTROL_ESCAPES: dict[str, str] = {
     "\b": "\\b",
     "\f": "\\f",
 }
+
+
+class _TableBorders(NamedTuple):
+    top_left: str
+    top_mid: str
+    top_right: str
+    horiz: str
+    head_left: str
+    head_mid: str
+    head_right: str
+    head_horiz: str
+    bot_left: str
+    bot_mid: str
+    bot_right: str
+    outer_vert: str
+    inner_vert: str
+
+
+_UNICODE_BORDERS = _TableBorders(
+    top_left="┌",
+    top_mid="┬",
+    top_right="┐",
+    horiz="─",
+    head_left="├",
+    head_mid="┼",
+    head_right="┤",
+    head_horiz="─",
+    bot_left="└",
+    bot_mid="┴",
+    bot_right="┘",
+    outer_vert="│",
+    inner_vert="│",
+)
+
+_ASCII_BORDERS = _TableBorders(
+    top_left="+",
+    top_mid="+",
+    top_right="+",
+    horiz="-",
+    head_left="+",
+    head_mid="+",
+    head_right="+",
+    head_horiz="-",
+    bot_left="+",
+    bot_mid="+",
+    bot_right="+",
+    outer_vert="|",
+    inner_vert="|",
+)
 
 
 class TreeEntry(NamedTuple):
@@ -147,6 +197,26 @@ def _effective_ellipsis(ellipsis: str, norm_encoding: str | None) -> str:
     if norm_encoding is None or _can_encode(ellipsis, norm_encoding):
         return ellipsis
     return "..."
+
+
+def _effective_borders(norm_encoding: str | None) -> _TableBorders:
+    if norm_encoding is None or all(_can_encode(ch, norm_encoding) for ch in _UNICODE_BORDERS):
+        return _UNICODE_BORDERS
+    return _ASCII_BORDERS
+
+
+def _display_width(text: str) -> int:
+    width = 0
+    for ch in text:
+        if unicodedata.combining(ch):
+            continue
+        width += 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+    return width
+
+
+def _pad_cell(text: str, width: int) -> str:
+    pad = width - _display_width(text)
+    return f"{text}{' ' * pad}" if pad > 0 else text
 
 
 def _char_escape_hex(ch: str) -> str:
@@ -372,27 +442,42 @@ def format_tree_human(
     cwd: Path | None = None,
     ellipsis: str = "…",
     encoding: str | None = None,
+    color: bool = False,
 ) -> str:
-    """Render a compact, aligned, secret-safe human/agent-readable tree view."""
+    """Render a clean, aligned, secret-safe human/agent-readable tree table."""
     norm_encoding = _normalize_encoding(encoding)
     effective_ellipsis = _effective_ellipsis(ellipsis, norm_encoding)
+    styler = Styler(color=color, encoding=norm_encoding)
     resolved_root = loaded.root_path.resolve()
 
     root_label = _escape_plain_text(
         _format_root_display(resolved_root, cwd=cwd),
         norm_encoding,
     )
+    file_count = len(loaded.config_files)
+    file_word = "file" if file_count == 1 else "files"
     if loaded.active_env is not None:
         env_label = _escape_plain_text(loaded.active_env, norm_encoding)
         ov_count = len(loaded.active_overlays)
         ov_word = "overlay" if ov_count == 1 else "overlays"
-        files_label = f"{len(loaded.config_files)} base + {ov_count} {ov_word}"
+        files_label = f"{file_count} base + {ov_count} {ov_word}"
     else:
         env_label = "base"
-        files_label = str(len(loaded.config_files))
+        files_label = f"{file_count} {file_word}"
 
-    header = f"yamtype tree (root: {root_label}, env: {env_label}, files: {files_label})"
     entries = list(iter_tree_entries(loaded.root))
+    key_word = "key" if len(entries) == 1 else "keys"
+    header_parts: list[str] = []
+    if root_label != ".":
+        header_parts.append(f"{styler.dim('root:')} {styler.bold(root_label)}")
+    env_styled = (
+        styler.bold_yellow(env_label) if loaded.active_env is not None else styler.bold(env_label)
+    )
+    header_parts.append(f"{styler.dim('env:')} {env_styled}")
+    header_parts.append(styler.dim(files_label))
+    header_parts.append(styler.dim(f"{len(entries)} {key_word}"))
+    header = styler.dim(styler.dot_sep).join(header_parts)
+
     if not entries:
         return header
 
@@ -417,13 +502,46 @@ def format_tree_human(
             )
         )
 
-    w1 = max(len(r[0]) for r in rows)
-    w2 = max(len(r[1]) for r in rows)
-    w3 = max(len(r[2]) for r in rows)
+    headers = ("key", "tag", "value", "source")
+    widths = tuple(
+        max(_display_width(headers[i]), *(_display_width(r[i]) for r in rows)) for i in range(4)
+    )
+    b = _effective_borders(norm_encoding)
+    outer_v = styler.dim(b.outer_vert)
+    inner_v = styler.dim(b.inner_vert)
 
-    lines = [header, ""]
-    for c1, c2, c3, c4 in rows:
-        lines.append(f"{c1:<{w1}}  {c2:<{w2}}  {c3:<{w3}}  {c4}")
+    def _rule(left: str, mid: str, right: str, fill: str) -> str:
+        return styler.dim(left + mid.join(fill * (w + 2) for w in widths) + right)
+
+    def _header_row() -> str:
+        cells = [styler.bold(_pad_cell(headers[i], widths[i])) for i in range(4)]
+        return f"{outer_v} {f' {inner_v} '.join(cells)} {outer_v}"
+
+    def _data_row(entry: TreeEntry, row: tuple[str, str, str, str]) -> str:
+        c0 = _pad_cell(row[0], widths[0])
+        c1 = styler.cyan(_pad_cell(row[1], widths[1]))
+        val_padded = _pad_cell(row[2], widths[2])
+        if entry.is_env:
+            c2 = styler.magenta(val_padded)
+        elif entry.value is None:
+            c2 = styler.dim(val_padded)
+        else:
+            c2 = val_padded
+        src_padded = _pad_cell(row[3], widths[3])
+        c3 = styler.yellow(src_padded) if entry.overridden else styler.dim(src_padded)
+        return f"{outer_v} {f' {inner_v} '.join((c0, c1, c2, c3))} {outer_v}"
+
+    lines = [
+        header,
+        "",
+        _rule(b.top_left, b.top_mid, b.top_right, b.horiz),
+        _header_row(),
+        _rule(b.head_left, b.head_mid, b.head_right, b.head_horiz),
+        *(_data_row(entry, row) for entry, row in zip(entries, rows, strict=True)),
+        _rule(b.bot_left, b.bot_mid, b.bot_right, b.horiz),
+    ]
+    if loaded.active_env is not None and any(e.overridden for e in entries):
+        lines.append(f"{styler.yellow('*')} {styler.dim(f'overridden by {env_label} overlay')}")
     return "\n".join(lines)
 
 

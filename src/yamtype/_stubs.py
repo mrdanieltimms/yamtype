@@ -93,6 +93,21 @@ class SyncResult(NamedTuple):
     target_path: Path
     up_to_date: bool
     diagnostic: Diagnostic | None = None
+    changed: bool = False
+    file_count: int = 0
+    overlay_count: int = 0
+    key_count: int = 0
+    root_path: Path | None = None
+
+
+def _count_leaves(section: SectionIR) -> int:
+    total = 0
+    for entry in section.entries:
+        if isinstance(entry, SectionIR):
+            total += _count_leaves(entry)
+        else:
+            total += 1
+    return total
 
 
 def check_venv_match() -> None:
@@ -524,6 +539,9 @@ def sync_stubs(
         raise YamtypeError(checked.diagnostics)
     assert checked.active_root is not None
     expected = generate_stub(checked.active_root, include_line_numbers=include_line_numbers)
+    file_count = len(checked.config_files)
+    overlay_count = len(checked.overlay_files)
+    key_count = _count_leaves(checked.active_root)
 
     if check_only:
         if not target.is_file():
@@ -535,6 +553,10 @@ def sync_stubs(
                     message=(f"Missing stub file at {target}; run `yamtype sync` to generate it"),
                     file=str(target),
                 ),
+                file_count=file_count,
+                overlay_count=overlay_count,
+                key_count=key_count,
+                root_path=checked.root_path,
             )
         try:
             if target.stat().st_size > MAX_CONFIG_FILE_BYTES:
@@ -563,10 +585,42 @@ def sync_stubs(
                     ),
                     file=str(target),
                 ),
+                file_count=file_count,
+                overlay_count=overlay_count,
+                key_count=key_count,
+                root_path=checked.root_path,
             )
-        return SyncResult(target_path=target, up_to_date=True, diagnostic=None)
+        return SyncResult(
+            target_path=target,
+            up_to_date=True,
+            diagnostic=None,
+            changed=False,
+            file_count=file_count,
+            overlay_count=overlay_count,
+            key_count=key_count,
+            root_path=checked.root_path,
+        )
 
     if not target.is_symlink() and target.is_dir():
         raise IsADirectoryError(f"Stub output path is a directory: {target}")
-    _atomic_write(target, expected)
-    return SyncResult(target_path=target, up_to_date=True, diagnostic=None)
+
+    already_current = False
+    if not target.is_symlink() and target.is_file():
+        try:
+            if target.stat().st_size <= MAX_CONFIG_FILE_BYTES:
+                already_current = target.read_text(encoding="utf-8") == expected
+        except (OSError, UnicodeDecodeError):
+            already_current = False
+
+    if not already_current:
+        _atomic_write(target, expected)
+    return SyncResult(
+        target_path=target,
+        up_to_date=True,
+        diagnostic=None,
+        changed=not already_current,
+        file_count=file_count,
+        overlay_count=overlay_count,
+        key_count=key_count,
+        root_path=checked.root_path,
+    )
